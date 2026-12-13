@@ -47,7 +47,8 @@ public:
     double getTailLengthSeconds() const override { return 2.5; }
 
     // Step 5: Built-in Factory Presets
-    int getNumPrograms() override { return 6; }
+    int getNumPrograms() override { return 1; }
+    int getNumFactoryPresets() const noexcept { return 6; }
     int getCurrentProgram() override { return currentProgramIndex.load (std::memory_order_relaxed); }
     void setCurrentProgram (int index) override;
     const juce::String getProgramName (int index) override;

@@ -844,6 +844,8 @@ void UkeItAudioProcessor::setStateInformation (const void* data, int sizeInBytes
             const int savedPad = static_cast<int> (restored.getProperty ("activeChordPadIndex", 0));
             activeChordPadIndex.store (juce::jlimit (0, 7, savedPad), std::memory_order_relaxed);
             apvts.replaceState (restored);
+            for (auto* param : getParameters())
+                param->sendValueChangedMessageToListeners (param->getValue());
         }
     }
 }

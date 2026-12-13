@@ -179,14 +179,14 @@ UkeItAudioProcessorEditor::UkeItAudioProcessorEditor (UkeItAudioProcessor& p)
 
     prevPresetBtn.onClick = [this]
     {
-        const int n = audioProcessor.getNumPrograms();
+        const int n = audioProcessor.getNumFactoryPresets();
         const int prev = (audioProcessor.getCurrentProgram() - 1 + n) % n;
         audioProcessor.setCurrentProgram (prev);
         refreshPresetLabel();
     };
     nextPresetBtn.onClick = [this]
     {
-        const int n = audioProcessor.getNumPrograms();
+        const int n = audioProcessor.getNumFactoryPresets();
         const int next = (audioProcessor.getCurrentProgram() + 1) % n;
         audioProcessor.setCurrentProgram (next);
         refreshPresetLabel();
