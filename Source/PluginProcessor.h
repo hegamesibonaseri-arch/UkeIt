@@ -18,8 +18,7 @@ struct UkeItUiTelemetry
     std::atomic<bool>     activeMinor { false };
 };
 
-class UkeItAudioProcessor : public juce::AudioProcessor,
-                            private juce::AsyncUpdater
+class UkeItAudioProcessor : public juce::AudioProcessor
 {
 public:
     UkeItAudioProcessor();
@@ -64,8 +63,6 @@ public:
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 private:
-    void handleAsyncUpdate() override;
-    void loadBodyImpulseResponse (int bodyTypeIndex);
     void processSubBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages);
 
     struct StringDispersionAllpass
@@ -143,7 +140,8 @@ private:
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedIslandVerb;
     juce::SmoothedValue<float, juce::ValueSmoothingTypes::Linear> smoothedMonoSnap;
 
-    juce::dsp::Convolution bodyConvolution;
+    std::array<juce::dsp::Convolution, 3> bodyConvolutions;
+    bool bodyIrsLoaded = false;
     juce::AudioBuffer<float> stereoWorkBuffer;
     juce::AudioBuffer<float> convScratchBuffer;
     juce::AudioBuffer<float> reverbScratchBuffer;
@@ -162,8 +160,6 @@ private:
     std::atomic<int> activeChordPadIndex { 0 };
     std::atomic<int> pendingAuditionPad { -1 };
     std::atomic<bool> pendingAuditionUp { false };
-    std::atomic<int> requestedBodyIr { 0 };
-    int currentLoadedBodyIr = -1;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UkeItAudioProcessor)
 };

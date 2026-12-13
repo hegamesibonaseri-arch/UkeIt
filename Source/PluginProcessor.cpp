@@ -155,7 +155,6 @@ UkeItAudioProcessor::UkeItAudioProcessor()
 
 UkeItAudioProcessor::~UkeItAudioProcessor()
 {
-    cancelPendingUpdate();
 }
 
 juce::AudioProcessorValueTreeState::ParameterLayout UkeItAudioProcessor::createParameterLayout()
@@ -269,8 +268,18 @@ void UkeItAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     reverbScratchBuffer.setSize (2, maxPreparedBlockSize, false, true, true);
 
     juce::dsp::ProcessSpec spec { currentSampleRate, static_cast<juce::uint32> (maxPreparedBlockSize), 2 };
-    bodyConvolution.prepare (spec);
-    loadBodyImpulseResponse (static_cast<int> (apvts.getRawParameterValue ("ukeit_body_type")->load()));
+    if (! bodyIrsLoaded)
+    {
+        bodyConvolutions[0].loadImpulseResponse (BinaryData::KoaConcert_wav, BinaryData::KoaConcert_wavSize,
+            juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::yes, 0, juce::dsp::Convolution::Normalise::yes);
+        bodyConvolutions[1].loadImpulseResponse (BinaryData::KukiTamanu8_wav, BinaryData::KukiTamanu8_wavSize,
+            juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::yes, 0, juce::dsp::Convolution::Normalise::yes);
+        bodyConvolutions[2].loadImpulseResponse (BinaryData::ResonatorBanjo_wav, BinaryData::ResonatorBanjo_wavSize,
+            juce::dsp::Convolution::Stereo::yes, juce::dsp::Convolution::Trim::yes, 0, juce::dsp::Convolution::Normalise::yes);
+        bodyIrsLoaded = true;
+    }
+    for (auto& conv : bodyConvolutions)
+        conv.prepare (spec);
 
     islandReverb.prepare (spec);
     juce::dsp::Reverb::Parameters rp;
@@ -292,30 +301,6 @@ void UkeItAudioProcessor::releaseResources()
     microArticulations.reset();
 }
 
-void UkeItAudioProcessor::handleAsyncUpdate()
-{
-    loadBodyImpulseResponse (requestedBodyIr.load (std::memory_order_relaxed));
-}
-
-void UkeItAudioProcessor::loadBodyImpulseResponse (int bodyTypeIndex)
-{
-    const int idx = juce::jlimit (0, 2, bodyTypeIndex);
-    if (idx == currentLoadedBodyIr)
-        return;
-
-    currentLoadedBodyIr = idx;
-    const void* irData = BinaryData::KoaConcert_wav;
-    size_t irSize      = BinaryData::KoaConcert_wavSize;
-
-    if (idx == 1)      { irData = BinaryData::KukiTamanu8_wav;    irSize = BinaryData::KukiTamanu8_wavSize; }
-    else if (idx == 2) { irData = BinaryData::ResonatorBanjo_wav; irSize = BinaryData::ResonatorBanjo_wavSize; }
-
-    bodyConvolution.loadImpulseResponse (irData, irSize,
-                                         juce::dsp::Convolution::Stereo::yes,
-                                         juce::dsp::Convolution::Trim::yes,
-                                         0,
-                                         juce::dsp::Convolution::Normalise::yes);
-}
 
 void UkeItAudioProcessor::triggerUiChordAudition (int padIndex, bool isUpstroke) noexcept
 {
@@ -398,11 +383,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     strummer.setEndingBrake (brake);
     strummer.setCapo (capo);
 
-    if (bodyIdx != requestedBodyIr.load (std::memory_order_relaxed))
-    {
-        requestedBodyIr.store (bodyIdx, std::memory_order_relaxed);
-        triggerAsyncUpdate();
-    }
 
     // Handle UI chord pad audition clicks lock-free
     const int pad = pendingAuditionPad.exchange (-1, std::memory_order_acq_rel);
@@ -530,7 +510,7 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     convScratchBuffer.copyFrom (1, 0, stereoWorkBuffer, 1, 0, numSamples);
     {
         juce::dsp::AudioBlock<float> convBlock (convScratchBuffer.getArrayOfWritePointers(), 2, static_cast<size_t> (numSamples));
-        bodyConvolution.process (juce::dsp::ProcessContextReplacing<float> (convBlock));
+        bodyConvolutions[static_cast<size_t> (juce::jlimit (0, 2, bodyIdx))].process (juce::dsp::ProcessContextReplacing<float> (convBlock));
     }
 
     auto* convL = convScratchBuffer.getReadPointer (0);
