@@ -1,0 +1,5 @@
+build/
+JUCE/
+pluginval_bin/
+*.zip
+.DS_Store

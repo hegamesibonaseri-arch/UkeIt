@@ -1,0 +1,91 @@
+name: Build & Validate UKe-It Audio Plugins
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "CMakeLists.txt"
+      - "Source/**"
+      - "Assets/**"
+      - ".github/workflows/build-plugins.yml"
+  pull_request:
+    paths:
+      - "CMakeLists.txt"
+      - "Source/**"
+      - "Assets/**"
+  workflow_dispatch:
+
+env:
+  JUCE_TAG: "8.0.18-security"
+  BUILD_TYPE: "Release"
+
+jobs:
+  build-and-validate:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            artifact_name: UkeIt-Windows-x64
+            cmake_extra_args: "-A x64"
+            vst3_glob: "build/UkeIt_artefacts/Release/VST3/*.vst3"
+          - os: macos-14
+            artifact_name: UkeIt-macOS-Universal
+            cmake_extra_args: "-G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"
+            vst3_glob: "build/UkeIt_artefacts/Release/VST3/*.vst3"
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout UkeIt repository
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned JUCE (${{ env.JUCE_TAG }})
+        uses: actions/checkout@v4
+        with:
+          repository: juce-framework/JUCE
+          ref: ${{ env.JUCE_TAG }}
+          path: JUCE
+          fetch-depth: 1
+
+      - name: Configure CMake
+        shell: bash
+        run: |
+          cmake -B build \
+            -DCMAKE_BUILD_TYPE=${{ env.BUILD_TYPE }} \
+            -DJUCE_PATH="${GITHUB_WORKSPACE}/JUCE" \
+            ${{ matrix.cmake_extra_args }}
+
+      - name: Build VST3, AU (macOS), and Standalone
+        shell: bash
+        run: |
+          cmake --build build --config ${{ env.BUILD_TYPE }} --parallel
+
+      - name: Download pluginval
+        shell: bash
+        run: |
+          curl -fSL "https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_${{ runner.os }}.zip" -o pluginval.zip
+          mkdir -p pluginval_bin
+          unzip -q pluginval.zip -d pluginval_bin
+
+      - name: Run pluginval (Strictness Level 10, Headless)
+        shell: bash
+        run: |
+          VST3_PATH=$(ls -d ${{ matrix.vst3_glob }} | head -n 1)
+          echo "Validating: ${VST3_PATH}"
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            ./pluginval_bin/pluginval.exe --strictness-level 10 --skip-gui-tests --validate-in-process "${VST3_PATH}"
+          else
+            ./pluginval_bin/pluginval.app/Contents/MacOS/pluginval --strictness-level 10 --skip-gui-tests --validate-in-process "${VST3_PATH}"
+          fi
+
+      - name: Upload built plugin artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: |
+            build/UkeIt_artefacts/Release/VST3/**
+            build/UkeIt_artefacts/Release/AU/**
+            build/UkeIt_artefacts/Release/Standalone/**
+          if-no-files-found: error

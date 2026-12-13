@@ -1,0 +1,585 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>UkeIt Studio — Kavea Musik</title>
+<style>
+  :root {
+    --bg: #101114;
+    --panel: #191b21;
+    --panel2: #222630;
+    --gold: #d4af37;
+    --gold-bright: #f5c842;
+    --teal: #2dd4bf;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --border: rgba(212, 175, 55, 0.28);
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: radial-gradient(circle at top, #1b1e27 0%, var(--bg) 68%);
+    color: var(--text);
+    min-height: 100vh;
+    padding: 12px;
+  }
+  .studio {
+    max-width: 1020px;
+    margin: 0 auto;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 14px;
+    padding: 14px;
+    box-shadow: 0 20px 50px rgba(0,0,0,0.55);
+  }
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding-bottom: 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand h1 {
+    margin: 0;
+    font-size: 1.25rem;
+    letter-spacing: 0.08em;
+    color: var(--gold-bright);
+  }
+  .brand span {
+    font-size: 0.72rem;
+    color: var(--muted);
+    letter-spacing: 0.14em;
+    text-transform: uppercase;
+  }
+  .transport {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px;
+    align-items: center;
+  }
+  button, select {
+    background: var(--panel2);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 12px;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+    transition: transform 0.08s ease, background 0.15s ease;
+  }
+  button:active { transform: scale(0.96); }
+  button.primary {
+    background: linear-gradient(135deg, var(--gold), var(--gold-bright));
+    color: #101114;
+    border: none;
+  }
+  button.active {
+    background: var(--teal);
+    color: #081214;
+    border-color: var(--teal);
+  }
+  .fretboard-wrap {
+    margin: 14px 0;
+    background: linear-gradient(180deg, #2d1c12, #1d120c);
+    border: 1px solid rgba(212,175,55,0.45);
+    border-radius: 10px;
+    padding: 10px;
+  }
+  svg#fretboard {
+    width: 100%;
+    height: 118px;
+    display: block;
+  }
+  .section-title {
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.12em;
+    color: var(--gold);
+    margin: 12px 0 6px;
+  }
+  .chord-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(84px, 1fr));
+    gap: 8px;
+  }
+  .chord-pad {
+    padding: 14px 8px;
+    text-align: center;
+    font-size: 1rem;
+    color: var(--gold-bright);
+    background: #14161c;
+    border: 1px solid var(--border);
+  }
+  .chord-pad.selected {
+    background: rgba(212,175,55,0.22);
+    border-color: var(--gold-bright);
+  }
+  .seq-grid {
+    display: grid;
+    grid-template-columns: repeat(16, 1fr);
+    gap: 4px;
+    margin-top: 6px;
+  }
+  .step-cell {
+    background: #14161c;
+    border: 1px solid rgba(255,255,255,0.1);
+    border-radius: 6px;
+    padding: 8px 0;
+    text-align: center;
+    font-size: 0.78rem;
+    font-weight: 700;
+    color: var(--gold-bright);
+    user-select: none;
+    cursor: pointer;
+  }
+  .step-cell.playing {
+    border-color: var(--teal);
+    box-shadow: 0 0 10px rgba(45,212,191,0.55);
+    background: rgba(45,212,191,0.18);
+  }
+  .sliders {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+  }
+  .slider-card {
+    background: #14161c;
+    border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 8px;
+    padding: 8px 10px;
+  }
+  .slider-card label {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.75rem;
+    color: var(--muted);
+    margin-bottom: 6px;
+  }
+  .slider-card strong { color: var(--gold-bright); }
+  input[type="range"] {
+    width: 100%;
+    accent-color: var(--gold-bright);
+  }
+  .footer-bar {
+    margin-top: 12px;
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.78rem;
+    color: var(--muted);
+    border-top: 1px solid var(--border);
+    padding-top: 10px;
+  }
+  @media (max-width: 640px) {
+    .seq-grid { grid-template-columns: repeat(8, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="studio">
+  <div class="header">
+    <div class="brand">
+      <h1>UkeIt STUDIO</h1>
+      <span>Kavea Musik • Cook Islands Strummer</span>
+    </div>
+    <div class="transport">
+      <button id="playBtn" class="primary">Play Groove</button>
+      <select id="styleSelect" aria-label="Rhythm Style">
+        <option value="0">String-Band</option>
+        <option value="1">Tahitian Bubble</option>
+        <option value="2">Slow 'Imene</option>
+        <option value="3">Island Reggae</option>
+      </select>
+      <button id="tamanuBtn">8-Str Tamanu</button>
+      <button id="highABtn">High-A 5th</button>
+      <label style="display:inline-flex;align-items:center;gap:6px;font-size:0.82rem;">
+        BPM <input id="bpmInput" type="number" value="124" min="60" max="200" style="width:58px;background:#14161c;color:#f5c842;border:1px solid var(--border);border-radius:6px;padding:6px;">
+      </label>
+      <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer;background:var(--panel2);border:1px solid var(--border);border-radius:8px;padding:7px 10px;font-size:0.82rem;">
+        + WAV Sample
+        <input id="sampleUploadInput" type="file" accept="audio/*" style="display:none;">
+      </label>
+    </div>
+  </div>
+
+  <div class="fretboard-wrap">
+    <svg id="fretboard" viewBox="0 0 800 120" preserveAspectRatio="none"></svg>
+  </div>
+
+  <div class="section-title">Chord Pads (Keys 1–8 • Shift = Upstroke)</div>
+  <div class="chord-grid" id="chordGrid"></div>
+
+  <div class="section-title">16-Step Groove Grid (Click to Cycle: D / U / R / X / B / .)</div>
+  <div class="seq-grid" id="seqGrid"></div>
+
+  <div class="section-title">Acoustic Tone & Tropical Layers</div>
+  <div class="sliders">
+    <div class="slider-card"><label>Body Res <strong id="valBodyRes">45%</strong></label><input id="ctrlBodyRes" type="range" min="0" max="100" value="45"></div>
+    <div class="slider-card"><label>Strum Speed <strong id="valStrumSpeed">22 ms</strong></label><input id="ctrlStrumSpeed" type="range" min="8" max="60" value="22"></div>
+    <div class="slider-card"><label>Monofilament <strong id="valMonoSnap">35%</strong></label><input id="ctrlMonoSnap" type="range" min="0" max="100" value="35"></div>
+    <div class="slider-card"><label>Bubble Gate <strong id="valBubbleGate">55%</strong></label><input id="ctrlBubbleGate" type="range" min="15" max="100" value="55"></div>
+    <div class="slider-card"><label>Island Verb <strong id="valIslandVerb">24%</strong></label><input id="ctrlIslandVerb" type="range" min="0" max="100" value="24"></div>
+    <div class="slider-card"><label>Master Out <strong id="valMasterOut">80%</strong></label><input id="ctrlMasterOut" type="range" min="0" max="100" value="80"></div>
+  </div>
+
+  <div class="footer-bar">
+    <div id="statusText">Ready — Tap any chord pad or Play Groove</div>
+    <div id="sampleStatus">Synth: Karplus-Strong Waveguide</div>
+  </div>
+</div>
+
+<script>
+(() => {
+  const CHORDS = [
+    { name: 'C',  frets: [0,0,0,3] },
+    { name: 'G',  frets: [0,2,3,2] },
+    { name: 'Am', frets: [2,0,0,0] },
+    { name: 'F',  frets: [2,0,1,0] },
+    { name: 'D',  frets: [2,2,2,0] },
+    { name: 'Em', frets: [0,4,3,2] },
+    { name: 'Dm', frets: [2,2,1,0] },
+    { name: 'G7', frets: [0,2,1,2] }
+  ];
+  const OPEN_MIDI = [67, 60, 64, 69]; // G4, C4, E4, A4
+  const STYLES = [
+    ['D','.','D','U','X','U','D','U','D','.','D','U','X','U','R','U'],
+    ['B','U','B','U','X','U','B','U','B','U','B','U','X','U','B','U'],
+    ['D','.','.','.','D','.','U','.','.','.','U','.','D','.','U','.'],
+    ['.','.','X','.','D','U','.','.','.','.','X','.','D','U','.','.']
+  ];
+  const SYMBOLS = ['D','U','R','X','B','.'];
+
+  const state = {
+    chordIdx: 0,
+    styleIdx: 0,
+    pattern: [...STYLES[0]],
+    bpm: 124,
+    tamanu8: false,
+    highA: false,
+    bodyRes: 0.45,
+    strumSpeedMs: 22,
+    monoSnap: 0.35,
+    bubbleGate: 0.55,
+    islandVerb: 0.24,
+    masterOut: 0.80,
+    playing: false,
+    step: 0,
+    nextNoteTime: 0,
+    schedulerId: null,
+    activeVisualTimers: new Set(),
+    customSample: null,
+    customSampleFreq: 440
+  };
+
+  let audioCtx = null;
+  let masterGain = null;
+  let wetGain = null;
+  let convolver = null;
+
+  function ensureAudio() {
+    if (!audioCtx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = state.masterOut;
+      masterGain.connect(audioCtx.destination);
+
+      convolver = audioCtx.createConvolver();
+      const len = Math.floor(audioCtx.sampleRate * 1.4);
+      const ir = audioCtx.createBuffer(2, len, audioCtx.sampleRate);
+      for (let ch = 0; ch < 2; ch++) {
+        const d = ir.getChannelData(ch);
+        for (let i = 0; i < len; i++) {
+          d[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, 2.8);
+        }
+      }
+      convolver.buffer = ir;
+      wetGain = audioCtx.createGain();
+      wetGain.gain.value = state.islandVerb * 0.5;
+      convolver.connect(wetGain);
+      wetGain.connect(masterGain);
+    }
+    if (audioCtx.state === 'suspended') audioCtx.resume();
+  }
+
+  function midiToFreq(m) {
+    return 440 * Math.pow(2, (m - 69) / 12);
+  }
+
+  function pluckString(freq, time, velocity, isUp, isChuck, isBubble) {
+    ensureAudio();
+    const sr = audioCtx.sampleRate;
+    const dur = isChuck ? 0.08 : (isBubble ? 0.14 + 0.22 * state.bubbleGate : 1.25);
+
+    if (state.customSample) {
+      const src = audioCtx.createBufferSource();
+      src.buffer = state.customSample;
+      src.playbackRate.setValueAtTime(freq / state.customSampleFreq, time);
+      const g = audioCtx.createGain();
+      g.gain.setValueAtTime(velocity * 0.45, time);
+      g.gain.exponentialRampToValueAtTime(0.001, time + dur);
+      src.connect(g);
+      g.connect(masterGain);
+      g.connect(convolver);
+      src.start(time);
+      src.stop(time + dur + 0.02);
+      return;
+    }
+
+    const len = Math.max(64, Math.floor(sr * dur));
+    const buf = audioCtx.createBuffer(1, len, sr);
+    const out = buf.getChannelData(0);
+    const period = Math.max(8, Math.round(sr / freq));
+    const ring = new Float32Array(period);
+    for (let i = 0; i < period; i++) ring[i] = (Math.random() * 2 - 1) * velocity;
+
+    const pluckPos = isUp ? 0.16 : 0.28;
+    const comb = Math.max(1, Math.min(period - 1, Math.round(period * pluckPos)));
+    for (let i = period - 1; i >= comb; i--) ring[i] -= 0.72 * ring[i - comb];
+
+    const damp = isChuck ? 0.84 : (0.986 + state.bodyRes * 0.011);
+    const bright = isUp ? 0.62 : 0.48 + state.monoSnap * 0.22;
+    let idx = 0, lp = 0;
+    for (let i = 0; i < len; i++) {
+      const s = ring[idx];
+      out[i] = s * 0.42;
+      lp = lp + bright * (s - lp);
+      ring[idx] = lp * damp;
+      idx = (idx + 1) % period;
+    }
+
+    const src = audioCtx.createBufferSource();
+    src.buffer = buf;
+    src.connect(masterGain);
+    src.connect(convolver);
+    src.start(time);
+  }
+
+  function getActiveFrets() {
+    const f = [...CHORDS[state.chordIdx].frets];
+    if (state.highA && f[3] < 5) f[3] = 5;
+    return f;
+  }
+
+  function strumChord(symbol, when) {
+    if (symbol === '.') return;
+    ensureAudio();
+    const isUp = symbol === 'U';
+    const isChuck = symbol === 'X';
+    const isBubble = symbol === 'B';
+    const isRoll = symbol === 'R';
+    const frets = getActiveFrets();
+    const sweepSec = (state.strumSpeedMs / 1000) * (isUp ? 0.72 : (isRoll ? 0.55 : 1.12));
+    const stepSec = sweepSec / 3;
+
+    for (let i = 0; i < 4; i++) {
+      const s = isUp ? (3 - i) : i;
+      const t = when + i * stepSec;
+      const midi = OPEN_MIDI[s] + frets[s];
+      const vel = (isChuck ? 0.45 : (isUp ? 0.72 : 0.85)) - i * 0.04;
+      pluckString(midiToFreq(midi), t, vel, isUp, isChuck, isBubble);
+      if (state.tamanu8) {
+        const compMidi = (s === 1) ? midi + 12 : midi;
+        pluckString(midiToFreq(compMidi), t + 0.0025, vel * 0.65, isUp, isChuck, isBubble);
+      }
+    }
+  }
+
+  function renderFretboard() {
+    const svg = document.getElementById('fretboard');
+    const frets = getActiveFrets();
+    const names = ['G', 'C', 'E', 'A'];
+    let html = '';
+    const startX = 48, fretW = 104;
+    for (let f = 0; f <= 7; f++) {
+      const x = startX + f * fretW;
+      html += `<line x1="${x}" y1="12" x2="${x}" y2="108" stroke="${f === 0 ? '#f5c842' : 'rgba(203,213,225,0.35)'}" stroke-width="${f === 0 ? 4 : 1.5}"/>`;
+    }
+    for (let s = 0; s < 4; s++) {
+      const y = 20 + s * 26;
+      html += `<text x="16" y="${y + 5}" fill="#d4af37" font-size="14" font-weight="700">${names[s]}</text>`;
+      html += `<line x1="${startX}" y1="${y}" x2="${startX + 7 * fretW}" y2="${y}" stroke="rgba(226,232,240,0.82)" stroke-width="${1.5 + (s === 1 ? 0.8 : 0)}"/>`;
+      if (frets[s] > 0) {
+        const cx = startX + (frets[s] - 0.5) * fretW;
+        const fill = (s === 3 && frets[s] === 5) ? '#2dd4bf' : '#f5c842';
+        html += `<circle cx="${cx}" cy="${y}" r="9" fill="${fill}"/>`;
+      }
+    }
+    svg.innerHTML = html;
+  }
+
+  function buildChordPads() {
+    const grid = document.getElementById('chordGrid');
+    grid.innerHTML = '';
+    CHORDS.forEach((c, idx) => {
+      const btn = document.createElement('button');
+      btn.className = 'chord-pad' + (idx === state.chordIdx ? ' selected' : '');
+      btn.textContent = c.name;
+      btn.addEventListener('click', (e) => {
+        state.chordIdx = idx;
+        document.querySelectorAll('.chord-pad').forEach((el, i) => el.classList.toggle('selected', i === idx));
+        renderFretboard();
+        ensureAudio();
+        strumChord(e.shiftKey ? 'U' : 'D', audioCtx.currentTime + 0.005);
+        document.getElementById('statusText').textContent = `Chord: ${c.name} (${e.shiftKey ? 'Upstroke' : 'Downstroke'})`;
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function buildSequencerGrid() {
+    const grid = document.getElementById('seqGrid');
+    grid.innerHTML = '';
+    state.pattern.forEach((sym, i) => {
+      const cell = document.createElement('div');
+      cell.className = 'step-cell';
+      cell.textContent = sym;
+      cell.dataset.step = i;
+      cell.addEventListener('click', () => {
+        const nextIdx = (SYMBOLS.indexOf(state.pattern[i]) + 1) % SYMBOLS.length;
+        state.pattern[i] = SYMBOLS[nextIdx];
+        cell.textContent = state.pattern[i];
+      });
+      grid.appendChild(cell);
+    });
+  }
+
+  function scheduleVisualStep(stepIdx, when) {
+    const delayMs = Math.max(0, (when - audioCtx.currentTime) * 1000);
+    const tid = setTimeout(() => {
+      state.activeVisualTimers.delete(tid);
+      document.querySelectorAll('.step-cell').forEach((el, idx) => el.classList.toggle('playing', idx === stepIdx));
+    }, delayMs);
+    state.activeVisualTimers.add(tid);
+  }
+
+  function startSequencer() {
+    ensureAudio();
+    state.playing = true;
+    state.step = 0;
+    state.nextNoteTime = audioCtx.currentTime + 0.04;
+    document.getElementById('playBtn').textContent = 'Stop Groove';
+
+    state.schedulerId = setInterval(() => {
+      const secPer16th = (60 / state.bpm) * 0.25;
+      while (state.nextNoteTime < audioCtx.currentTime + 0.085) {
+        const s = state.step;
+        strumChord(state.pattern[s], state.nextNoteTime);
+        scheduleVisualStep(s, state.nextNoteTime);
+        state.nextNoteTime += secPer16th;
+        state.step = (state.step + 1) & 15;
+      }
+    }, 25);
+  }
+
+  function stopSequencer() {
+    state.playing = false;
+    if (state.schedulerId) clearInterval(state.schedulerId);
+    state.schedulerId = null;
+    state.activeVisualTimers.forEach(clearTimeout);
+    state.activeVisualTimers.clear();
+    document.querySelectorAll('.step-cell').forEach(el => el.classList.remove('playing'));
+    document.getElementById('playBtn').textContent = 'Play Groove';
+  }
+
+  function detectFundamentalPitch(buffer) {
+    const data = buffer.getChannelData(0);
+    const sr = buffer.sampleRate;
+    const minLag = Math.floor(sr / 1100);
+    const maxLag = Math.min(data.length >> 1, Math.floor(sr / 180));
+    let bestLag = minLag, bestCorr = -1;
+    for (let lag = minLag; lag < maxLag; lag++) {
+      let sum = 0;
+      for (let i = 0; i < 1024 && i + lag < data.length; i++) sum += data[i] * data[i + lag];
+      if (sum > bestCorr) { bestCorr = sum; bestLag = lag; }
+    }
+    return sr / Math.max(1, bestLag);
+  }
+
+  function wireControls() {
+    const bindSlider = (id, valId, fmt, onChange) => {
+      const el = document.getElementById(id);
+      const valEl = document.getElementById(valId);
+      el.addEventListener('input', () => {
+        const v = parseFloat(el.value);
+        valEl.textContent = fmt(v);
+        onChange(v);
+      });
+    };
+
+    bindSlider('ctrlBodyRes', 'valBodyRes', v => `${v}%`, v => state.bodyRes = v / 100);
+    bindSlider('ctrlStrumSpeed', 'valStrumSpeed', v => `${v} ms`, v => state.strumSpeedMs = v);
+    bindSlider('ctrlMonoSnap', 'valMonoSnap', v => `${v}%`, v => state.monoSnap = v / 100);
+    bindSlider('ctrlBubbleGate', 'valBubbleGate', v => `${v}%`, v => state.bubbleGate = v / 100);
+    bindSlider('ctrlIslandVerb', 'valIslandVerb', v => `${v}%`, v => {
+      state.islandVerb = v / 100;
+      if (wetGain) wetGain.gain.value = state.islandVerb * 0.5;
+    });
+    bindSlider('ctrlMasterOut', 'valMasterOut', v => `${v}%`, v => {
+      state.masterOut = v / 100;
+      if (masterGain) masterGain.gain.value = state.masterOut;
+    });
+
+    document.getElementById('playBtn').addEventListener('click', () => state.playing ? stopSequencer() : startSequencer());
+
+    document.getElementById('styleSelect').addEventListener('change', (e) => {
+      state.styleIdx = parseInt(e.target.value, 10);
+      state.pattern = [...STYLES[state.styleIdx]];
+      buildSequencerGrid();
+    });
+
+    document.getElementById('tamanuBtn').addEventListener('click', (e) => {
+      state.tamanu8 = !state.tamanu8;
+      e.target.classList.toggle('active', state.tamanu8);
+    });
+
+    document.getElementById('highABtn').addEventListener('click', (e) => {
+      state.highA = !state.highA;
+      e.target.classList.toggle('active', state.highA);
+      renderFretboard();
+    });
+
+    document.getElementById('bpmInput').addEventListener('change', (e) => {
+      state.bpm = Math.max(60, Math.min(200, parseInt(e.target.value, 10) || 124));
+    });
+
+    document.getElementById('sampleUploadInput').addEventListener('change', async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      ensureAudio();
+      const arr = await file.arrayBuffer();
+      const decoded = await audioCtx.decodeAudioData(arr);
+      state.customSample = decoded;
+      state.customSampleFreq = detectFundamentalPitch(decoded);
+      document.getElementById('sampleStatus').textContent = `WAV: ${file.name} (${state.customSampleFreq.toFixed(1)} Hz)`;
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT') return;
+      if (e.key >= '1' && e.key <= '8') {
+        const idx = parseInt(e.key, 10) - 1;
+        state.chordIdx = idx;
+        document.querySelectorAll('.chord-pad').forEach((el, i) => el.classList.toggle('selected', i === idx));
+        renderFretboard();
+        ensureAudio();
+        strumChord(e.shiftKey ? 'U' : 'D', audioCtx.currentTime + 0.005);
+      }
+    });
+  }
+
+  buildChordPads();
+  buildSequencerGrid();
+  renderFretboard();
+  wireControls();
+})();
+</script>
+</body>
+</html>
