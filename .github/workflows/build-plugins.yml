@@ -67,7 +67,7 @@ jobs:
         run: |
           curl -fSL "https://github.com/Tracktion/pluginval/releases/latest/download/pluginval_${{ runner.os }}.zip" -o pluginval.zip
           mkdir -p pluginval_bin
-          unzip -q pluginval.zip -d pluginval_bin
+          if [ "${{ runner.os }}" = "Windows" ]; then 7z x -y pluginval.zip -opluginval_bin; else unzip -q pluginval.zip -d pluginval_bin; fi
 
       - name: Run pluginval (Strictness Level 10, Headless)
         shell: bash
