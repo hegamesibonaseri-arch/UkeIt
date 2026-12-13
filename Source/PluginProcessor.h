@@ -1,11 +1,13 @@
 #pragma once
 
 #include <juce_audio_processors/juce_audio_processors.h>
+#include <juce_audio_formats/juce_audio_formats.h>
 #include <juce_dsp/juce_dsp.h>
 #include "StrumEngine/UkeItCookIslandsStrummer.h"
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <vector>
 
 struct UkeItUiTelemetry
 {
@@ -16,6 +18,8 @@ struct UkeItUiTelemetry
     std::atomic<int>      currentStep { 0 };
     std::atomic<int>      activeRoot { 0 };
     std::atomic<bool>     activeMinor { false };
+    std::atomic<double>   currentBpm { 124.0 };
+    std::atomic<bool>     hostSyncActive { false };
 };
 
 class UkeItAudioProcessor : public juce::AudioProcessor
@@ -42,10 +46,11 @@ public:
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 2.5; }
 
-    int getNumPrograms() override { return 1; }
-    int getCurrentProgram() override { return 0; }
-    void setCurrentProgram (int) override {}
-    const juce::String getProgramName (int) override { return "Default"; }
+    // Step 5: Built-in Factory Presets
+    int getNumPrograms() override { return 6; }
+    int getCurrentProgram() override { return currentProgramIndex.load (std::memory_order_relaxed); }
+    void setCurrentProgram (int index) override;
+    const juce::String getProgramName (int index) override;
     void changeProgramName (int, const juce::String&) override {}
 
     void getStateInformation (juce::MemoryBlock& destData) override;
@@ -68,10 +73,25 @@ public:
     bool isMidiLearnArmed() const noexcept       { return midiLearnTargetSlot.load (std::memory_order_relaxed) >= 0; }
     int  getLastLearnedCc() const noexcept       { return lastLearnedCc.load (std::memory_order_relaxed); }
 
+    // Step 5: Hybrid WAV Sample Loader (Message thread load, lock-free audio thread read)
+    bool loadCustomSampleFromFile (const juce::File& file);
+    void clearCustomSample() noexcept;
+    bool hasCustomSample() const noexcept { return activeSampleSlot.load (std::memory_order_acquire) >= 0; }
+    juce::String getCustomSampleLabel() const;
+
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 private:
     void processSubBlock (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages);
+    static float detectFundamentalHz (const float* data, int numSamples, double sampleRate) noexcept;
+
+    struct CustomSampleBuffer
+    {
+        std::vector<float> mono;
+        double sampleRate = 44100.0;
+        float rootFreqHz = 440.0f;
+        juce::String label;
+    };
 
     struct StringDispersionAllpass
     {
@@ -105,11 +125,24 @@ private:
         uint32_t rng = 0x13579BDFu;
         StringDispersionAllpass dispersion;
 
+        // Hybrid WAV sample playback fields
+        bool usingSample = false;
+        double samplePos = 0.0;
+        double sampleRateRatio = 1.0;
+        float sampleGain = 0.0f;
+        float sampleEnv = 0.0f;
+        float sampleEnvDecay = 0.9995f;
+
         void prepare (double sampleRate) noexcept;
         void reset() noexcept;
-        void triggerPluck (int note, float velocity, bool isUpstroke, bool isChuck, double sampleRate) noexcept;
-        void dampen() noexcept { decayGain *= 0.84f; }
-        inline float processSample (float sympatheticIn) noexcept;
+        void triggerPluck (int note, float velocity, bool isUpstroke, bool isChuck,
+                           double sampleRate, const CustomSampleBuffer* customSample) noexcept;
+        void dampen() noexcept
+        {
+            decayGain *= 0.84f;
+            sampleEnvDecay = juce::jmin (sampleEnvDecay, 0.994f);
+        }
+        inline float processSample (float sympatheticIn, const CustomSampleBuffer* customSample) noexcept;
     };
 
     struct MicroArticulationSynth
@@ -134,10 +167,16 @@ private:
     juce::AudioProcessorValueTreeState apvts;
     ukeit::UkeItCookIslandsStrummer strummer;
     UkeItUiTelemetry telemetry;
+    juce::AudioFormatManager formatManager;
 
     static constexpr size_t kNumVoices = 24;
     std::array<UkuleleStringVoice, kNumVoices> voices;
     MicroArticulationSynth microArticulations;
+
+    // Double-buffered WAV sample slots for safe lock-free swapping
+    std::array<CustomSampleBuffer, 2> sampleSlots;
+    std::atomic<int> activeSampleSlot { -1 };
+    juce::SpinLock sampleMetaLock;
 
     double currentSampleRate = 44100.0;
     int maxPreparedBlockSize = 512;
@@ -150,26 +189,25 @@ private:
 
     std::array<juce::dsp::Convolution, 3> bodyConvolutions;
     bool bodyIrsLoaded = false;
+
     juce::AudioBuffer<float> stereoWorkBuffer;
     juce::AudioBuffer<float> convScratchBuffer;
     juce::AudioBuffer<float> reverbScratchBuffer;
     juce::dsp::Reverb islandReverb;
 
-    // 10 Hz DC blocker states (L/R)
     float dcX1L = 0.0f, dcY1L = 0.0f;
     float dcX1R = 0.0f, dcY1R = 0.0f;
     float dcCoeff = 0.9985f;
 
-    // 150 Hz sympathetic bridge coupling HPF
     float bridgeHpfCoeff = 0.98f;
     float bridgeHpfPrevIn = 0.0f;
     float bridgeHpfPrevOut = 0.0f;
 
+    std::atomic<int> currentProgramIndex { 0 };
     std::atomic<int> activeChordPadIndex { 0 };
     std::atomic<int> pendingAuditionPad { -1 };
     std::atomic<bool> pendingAuditionUp { false };
 
-    // Step 4: Lock-free 128-slot MIDI CC Learn & Expression
     std::array<std::atomic<int>, 128> ccToTargetSlot {};
     std::atomic<int> midiLearnTargetSlot { -1 };
     std::atomic<int> lastLearnedCc { -1 };

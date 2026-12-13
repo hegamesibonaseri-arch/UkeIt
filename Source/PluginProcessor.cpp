@@ -19,16 +19,41 @@ void UkeItAudioProcessor::UkuleleStringVoice::reset() noexcept
     envelope = 0.0f;
     midiNote = -1;
     active = false;
+    usingSample = false;
+    samplePos = 0.0;
+    sampleEnv = 0.0f;
     dispersion.reset();
 }
 
-void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velocity, bool isUpstroke, bool isChuck, double sampleRate) noexcept
+void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velocity, bool isUpstroke, bool isChuck,
+                                                            double sampleRate, const CustomSampleBuffer* customSample) noexcept
 {
     midiNote = note;
     const double freqHz = 440.0 * std::pow (2.0, (static_cast<double> (note) - 69.0) / 12.0);
+
+    // Subtle stereo spread across register
+    const float pan = juce::jlimit (-0.35f, 0.35f, (static_cast<float> (note - 66) / 18.0f) * 0.28f);
+    panL = std::cos ((pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f);
+    panR = std::sin ((pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f);
+
+    if (customSample != nullptr && customSample->mono.size() > 64)
+    {
+        usingSample = true;
+        samplePos = 0.0;
+        const double pitchRatio = freqHz / static_cast<double> (juce::jmax (80.0f, customSample->rootFreqHz));
+        sampleRateRatio = juce::jlimit (0.25, 4.0, pitchRatio * (customSample->sampleRate / juce::jmax (8000.0, sampleRate)));
+        sampleGain = juce::jlimit (0.08f, 1.0f, velocity) * (isChuck ? 0.42f : 0.78f);
+        sampleEnv = 1.0f;
+        const double targetT60 = isChuck ? 0.065 : (1.5 + 0.6 * velocity);
+        sampleEnvDecay = static_cast<float> (std::pow (0.001, 1.0 / juce::jmax (64.0, targetT60 * sampleRate)));
+        envelope = sampleGain;
+        active = true;
+        return;
+    }
+
+    usingSample = false;
     periodSamples = juce::jlimit (8, kMaxDelay - 2, static_cast<int> (std::round (sampleRate / juce::jmax (50.0, freqHz))));
 
-    // Fill initial excitation burst
     const float amp = juce::jlimit (0.05f, 1.0f, velocity) * (isChuck ? 0.35f : 0.65f);
     for (int i = 0; i < periodSamples; ++i)
     {
@@ -37,7 +62,6 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
         delayLine[static_cast<size_t> (i)] = white * amp;
     }
 
-    // Pluck-position comb filter: Upstroke brighter (closer to bridge), Downstroke warmer (soundhole)
     const float pluckPos = isUpstroke ? 0.16f : 0.28f;
     const int combDelay = juce::jlimit (1, periodSamples - 1, static_cast<int> (std::round (periodSamples * pluckPos)));
     for (int i = periodSamples - 1; i >= combDelay; --i)
@@ -48,7 +72,6 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
     dispersion.reset();
     dispersion.coeff = isUpstroke ? 0.13f : 0.09f;
 
-    // Sample-rate-invariant loop damping
     const double targetT60 = isChuck ? 0.065 : (1.35 + 0.55 * velocity);
     const double loopsPerSec = sampleRate / static_cast<double> (periodSamples);
     decayGain = static_cast<float> (std::pow (0.001, 1.0 / juce::jmax (1.0, targetT60 * loopsPerSec)));
@@ -56,19 +79,37 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
 
     lpCoeff = isChuck ? 0.72f : (isUpstroke ? 0.22f : 0.34f);
 
-    // Subtle stereo spread across register
-    const float pan = juce::jlimit (-0.35f, 0.35f, (static_cast<float> (note - 66) / 18.0f) * 0.28f);
-    panL = std::cos ((pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f);
-    panR = std::sin ((pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f);
-
     envelope = amp;
     active = true;
 }
 
-inline float UkeItAudioProcessor::UkuleleStringVoice::processSample (float sympatheticIn) noexcept
+inline float UkeItAudioProcessor::UkuleleStringVoice::processSample (float sympatheticIn, const CustomSampleBuffer* customSample) noexcept
 {
     if (! active)
         return 0.0f;
+
+    if (usingSample)
+    {
+        if (customSample == nullptr || customSample->mono.size() < 2)
+        {
+            active = false;
+            return 0.0f;
+        }
+        const size_t idx0 = static_cast<size_t> (samplePos);
+        if (idx0 + 1 >= customSample->mono.size() || sampleEnv < 1.0e-4f)
+        {
+            active = false;
+            return 0.0f;
+        }
+        const float frac = static_cast<float> (samplePos - static_cast<double> (idx0));
+        const float s0 = customSample->mono[idx0];
+        const float s1 = customSample->mono[idx0 + 1];
+        const float out = (s0 + frac * (s1 - s0)) * sampleGain * sampleEnv;
+        samplePos += sampleRateRatio;
+        sampleEnv *= sampleEnvDecay;
+        envelope = sampleGain * sampleEnv;
+        return out;
+    }
 
     const int readIndex = (writeIndex - periodSamples + kMaxDelay) % kMaxDelay;
     const float delayed = delayLine[static_cast<size_t> (readIndex)];
@@ -151,15 +192,15 @@ UkeItAudioProcessor::UkeItAudioProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "UkeItParameters", createParameterLayout())
 {
+    formatManager.registerBasicFormats();
+
     for (auto& slot : ccToTargetSlot)
         slot.store (-1, std::memory_order_relaxed);
     ccToTargetSlot[1].store (1, std::memory_order_relaxed);  // CC1 Mod Wheel -> Strum Speed offset
     ccToTargetSlot[11].store (2, std::memory_order_relaxed); // CC11 Expression -> Master Gain
 }
 
-UkeItAudioProcessor::~UkeItAudioProcessor()
-{
-}
+UkeItAudioProcessor::~UkeItAudioProcessor() = default;
 
 juce::AudioProcessorValueTreeState::ParameterLayout UkeItAudioProcessor::createParameterLayout()
 {
@@ -223,6 +264,143 @@ juce::AudioProcessorValueTreeState::ParameterLayout UkeItAudioProcessor::createP
         juce::AudioParameterFloatAttributes().withLabel ("dB")));
 
     return { params.begin(), params.end() };
+}
+
+const juce::String UkeItAudioProcessor::getProgramName (int index)
+{
+    static constexpr std::array<const char*, 6> kPresetNames = {
+        "Traditional Cook Islands Strummer",
+        "Tahitian Bubble Fast",
+        "Slow 'Imene Ballad",
+        "Kuki Tamanu 8-Str Shimmer",
+        "Island Reggae Skank",
+        "Solo Acoustic Pluck"
+    };
+    return kPresetNames[static_cast<size_t> (juce::jlimit (0, 5, index))];
+}
+
+void UkeItAudioProcessor::setCurrentProgram (int index)
+{
+    const int idx = juce::jlimit (0, 5, index);
+    currentProgramIndex.store (idx, std::memory_order_relaxed);
+    strummer.resetCustomPattern();
+
+    struct PresetDef
+    {
+        int style, body, playMode, capo;
+        bool highA, brake;
+        float bodyRes, speed, snap, gate, verb, master;
+    };
+
+    static constexpr std::array<PresetDef, 6> kPresets = {{
+        { 0, 1, 0, 0, false, false, 45.0f, 22.0f, 35.0f, 55.0f, 24.0f, 0.0f }, // Traditional Cook Islands
+        { 1, 1, 0, 0, true,  false, 38.0f, 16.0f, 52.0f, 40.0f, 18.0f, 0.0f }, // Tahitian Bubble Fast
+        { 2, 0, 0, 0, false, false, 62.0f, 36.0f, 20.0f, 78.0f, 42.0f, 0.0f }, // Slow 'Imene Ballad
+        { 0, 1, 0, 2, true,  false, 58.0f, 24.0f, 44.0f, 62.0f, 34.0f, 0.0f }, // Kuki Tamanu 8-Str Shimmer
+        { 3, 2, 0, 0, false, false, 42.0f, 18.0f, 58.0f, 35.0f, 28.0f, 0.0f }, // Island Reggae Skank
+        { 0, 0, 1, 0, false, false, 52.0f, 20.0f, 25.0f, 65.0f, 30.0f, 0.0f }  // Solo Acoustic Pluck
+    }};
+
+    const auto& pr = kPresets[static_cast<size_t> (idx)];
+    auto setParam = [this] (const char* id, float val)
+    {
+        if (auto* p = apvts.getParameter (id))
+            p->setValueNotifyingHost (p->convertTo0to1 (val));
+    };
+
+    setParam ("ukeit_style",        static_cast<float> (pr.style));
+    setParam ("ukeit_body_type",    static_cast<float> (pr.body));
+    setParam ("ukeit_play_mode",    static_cast<float> (pr.playMode));
+    setParam ("ukeit_capo",         static_cast<float> (pr.capo));
+    setParam ("ukeit_high_a",       pr.highA ? 1.0f : 0.0f);
+    setParam ("ukeit_ending_brake", pr.brake ? 1.0f : 0.0f);
+    setParam ("ukeit_body_res",     pr.bodyRes);
+    setParam ("ukeit_strum_speed",  pr.speed);
+    setParam ("ukeit_mono_snap",    pr.snap);
+    setParam ("ukeit_bubble_gate",  pr.gate);
+    setParam ("ukeit_island_verb",  pr.verb);
+    setParam ("ukeit_master_out",   pr.master);
+}
+
+float UkeItAudioProcessor::detectFundamentalHz (const float* data, int numSamples, double sampleRate) noexcept
+{
+    if (data == nullptr || numSamples < 256)
+        return 440.0f;
+
+    const int minLag = juce::jmax (16, static_cast<int> (sampleRate / 1100.0));
+    const int maxLag = juce::jmin (numSamples / 2, static_cast<int> (sampleRate / 180.0));
+    const int window = juce::jmin (2048, numSamples - maxLag);
+    if (window < 64 || maxLag <= minLag)
+        return 440.0f;
+
+    int bestLag = minLag;
+    float bestCorr = -1.0f;
+    for (int lag = minLag; lag < maxLag; ++lag)
+    {
+        float sum = 0.0f;
+        for (int i = 0; i < window; ++i)
+            sum += data[i] * data[i + lag];
+        if (sum > bestCorr)
+        {
+            bestCorr = sum;
+            bestLag = lag;
+        }
+    }
+    return static_cast<float> (sampleRate / static_cast<double> (juce::jmax (1, bestLag)));
+}
+
+bool UkeItAudioProcessor::loadCustomSampleFromFile (const juce::File& file)
+{
+    std::unique_ptr<juce::AudioFormatReader> reader (formatManager.createReaderFor (file));
+    if (reader == nullptr || reader->lengthInSamples < 64)
+        return false;
+
+    const int maxSamples = static_cast<int> (juce::jmin<int64_t> (reader->lengthInSamples, static_cast<int64_t> (reader->sampleRate * 4.0)));
+    juce::AudioBuffer<float> temp (static_cast<int> (reader->numChannels), maxSamples);
+    reader->read (&temp, 0, maxSamples, 0, true, true);
+
+    const int curSlot = activeSampleSlot.load (std::memory_order_acquire);
+    const int nextSlot = (curSlot == 0) ? 1 : 0;
+
+    auto& dst = sampleSlots[static_cast<size_t> (nextSlot)];
+    dst.mono.resize (static_cast<size_t> (maxSamples));
+    float peak = 1.0e-5f;
+    for (int i = 0; i < maxSamples; ++i)
+    {
+        float s = temp.getSample (0, i);
+        if (temp.getNumChannels() > 1)
+            s = 0.5f * (s + temp.getSample (1, i));
+        dst.mono[static_cast<size_t> (i)] = s;
+        peak = juce::jmax (peak, std::abs (s));
+    }
+    const float norm = 0.85f / peak;
+    for (auto& s : dst.mono)
+        s *= norm;
+
+    dst.sampleRate = reader->sampleRate;
+    dst.rootFreqHz = detectFundamentalHz (dst.mono.data(), maxSamples, reader->sampleRate);
+
+    {
+        const juce::SpinLock::ScopedLockType sl (sampleMetaLock);
+        dst.label = file.getFileNameWithoutExtension() + " (" + juce::String (dst.rootFreqHz, 1) + " Hz)";
+    }
+
+    activeSampleSlot.store (nextSlot, std::memory_order_release);
+    return true;
+}
+
+void UkeItAudioProcessor::clearCustomSample() noexcept
+{
+    activeSampleSlot.store (-1, std::memory_order_release);
+}
+
+juce::String UkeItAudioProcessor::getCustomSampleLabel() const
+{
+    const int slot = activeSampleSlot.load (std::memory_order_acquire);
+    if (slot < 0 || slot > 1)
+        return "Synth: Karplus-Strong";
+    const juce::SpinLock::ScopedLockType sl (const_cast<juce::SpinLock&> (sampleMetaLock));
+    return "WAV: " + sampleSlots[static_cast<size_t> (slot)].label;
 }
 
 juce::AudioProcessorParameter* UkeItAudioProcessor::getBypassParameter() const
@@ -309,7 +487,6 @@ void UkeItAudioProcessor::releaseResources()
     microArticulations.reset();
 }
 
-
 void UkeItAudioProcessor::triggerUiChordAudition (int padIndex, bool isUpstroke) noexcept
 {
     const int clamped = juce::jlimit (0, 7, padIndex);
@@ -366,7 +543,6 @@ void UkeItAudioProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce::
     if (totalSamples <= 0 || numChannels <= 0)
         return;
 
-    // Chunk into sub-blocks <= maxPreparedBlockSize so scratch buffers never allocate or overflow
     if (totalSamples <= maxPreparedBlockSize)
     {
         processSubBlock (buffer, midiMessages);
@@ -394,17 +570,14 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     const int numSamples = buffer.getNumSamples();
     const int numChannels = buffer.getNumChannels();
 
-    // Update strummer parameters atomically
     const bool strumOn  = apvts.getRawParameterValue ("ukeit_strum_enabled")->load() >= 0.5f;
     const int styleIdx  = static_cast<int> (apvts.getRawParameterValue ("ukeit_style")->load());
     const int bodyIdx   = static_cast<int> (apvts.getRawParameterValue ("ukeit_body_type")->load());
     const bool highA    = apvts.getRawParameterValue ("ukeit_high_a")->load() >= 0.5f;
     const bool brake    = apvts.getRawParameterValue ("ukeit_ending_brake")->load() >= 0.5f;
     const int capo      = static_cast<int> (apvts.getRawParameterValue ("ukeit_capo")->load());
-
     const bool soloMode = (static_cast<int> (apvts.getRawParameterValue ("ukeit_play_mode")->load()) == 1);
 
-    // Lock-free MIDI CC Learn & CC1/CC11 expression scan
     for (const auto meta : midiMessages)
     {
         const auto msg = meta.getMessage();
@@ -436,22 +609,18 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     strummer.setEndingBrake (brake);
     strummer.setCapo (capo);
 
-
-    // Handle UI chord pad audition clicks lock-free
     const int pad = pendingAuditionPad.exchange (-1, std::memory_order_acq_rel);
     if (pad >= 0 && pad < 8)
     {
-        // C, G, Am, F, D, Em, Dm, G7
-        static constexpr std::array<int, 8>  kRoots   = { 0, 7, 9, 5, 2, 4, 2, 7 };
-        static constexpr std::array<bool, 8> kMinors  = { false, false, true, false, false, true, true, false };
-        static constexpr std::array<bool, 8> kSevs    = { false, false, false, false, false, false, false, true };
+        static constexpr std::array<int, 8>  kRoots  = { 0, 7, 9, 5, 2, 4, 2, 7 };
+        static constexpr std::array<bool, 8> kMinors = { false, false, true, false, false, true, true, false };
+        static constexpr std::array<bool, 8> kSevs   = { false, false, false, false, false, false, false, true };
         strummer.triggerManualChord (kRoots[static_cast<size_t> (pad)],
                                      kMinors[static_cast<size_t> (pad)],
                                      kSevs[static_cast<size_t> (pad)],
                                      pendingAuditionUp.load (std::memory_order_relaxed));
     }
 
-    // Read host transport
     double hostBpm = 124.0;
     bool hostPlaying = false;
     double hostPpq = -1.0;
@@ -467,6 +636,9 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
                 hostPpq = *ppqOpt;
         }
     }
+
+    telemetry.currentBpm.store (hostBpm, std::memory_order_relaxed);
+    telemetry.hostSyncActive.store (hostPlaying && hostPpq >= 0.0, std::memory_order_relaxed);
 
     if (! soloMode)
     {
@@ -488,9 +660,8 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     if (const int shift = strummer.consumePendingFretShift(); shift >= 2)
         microArticulations.triggerFretSqueak (juce::jmin (1.0f, static_cast<float> (shift) * 0.25f));
 
-    // Smooth continuous parameters
     hostBypassMix.setTargetValue (1.0f);
-    smoothedMasterGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("ukeit_master_out")->load()));
+    smoothedMasterGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("ukeit_master_out")->load()) * ccExpressionGain);
     smoothedBodyRes.setTargetValue (apvts.getRawParameterValue ("ukeit_body_res")->load() * 0.01f);
     smoothedIslandVerb.setTargetValue (apvts.getRawParameterValue ("ukeit_island_verb")->load() * 0.01f);
     smoothedMonoSnap.setTargetValue (apvts.getRawParameterValue ("ukeit_mono_snap")->load() * 0.01f);
@@ -498,6 +669,9 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     stereoWorkBuffer.clear (0, numSamples);
     auto* workL = stereoWorkBuffer.getWritePointer (0);
     auto* workR = stereoWorkBuffer.getWritePointer (1);
+
+    const int sSlot = activeSampleSlot.load (std::memory_order_acquire);
+    const CustomSampleBuffer* activeSample = (sSlot == 0 || sSlot == 1) ? &sampleSlots[static_cast<size_t> (sSlot)] : nullptr;
 
     const float bridgeScale = (bodyIdx == 1) ? 0.0030f : 0.0018f;
     uint8_t activeMask = 0;
@@ -518,7 +692,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
                 const bool isUp = (ch == 2);
                 const bool isChuck = (ch == 3);
 
-                // Idle-first, lowest-envelope voice stealing
                 size_t chosen = 0;
                 float lowestEnv = 1.0e9f;
                 for (size_t v = 0; v < kNumVoices; ++v)
@@ -534,7 +707,7 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
                         chosen = v;
                     }
                 }
-                voices[chosen].triggerPluck (msg.getNoteNumber(), msg.getFloatVelocity(), isUp, isChuck, currentSampleRate);
+                voices[chosen].triggerPluck (msg.getNoteNumber(), msg.getFloatVelocity(), isUp, isChuck, currentSampleRate, activeSample);
                 activeMask |= static_cast<uint8_t> (1u << (msg.getNoteNumber() % 4));
             }
             else if (msg.isNoteOff())
@@ -558,7 +731,7 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
         {
             if (v.active)
             {
-                const float s = v.processSample (symp);
+                const float s = v.processSample (symp, activeSample);
                 sumL += s * v.panL;
                 sumR += s * v.panR;
             }
@@ -573,7 +746,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
         workR[i] = (sumR + micro) * 0.65f;
     }
 
-    // Parallel zero-latency Body IR Convolution
     convScratchBuffer.copyFrom (0, 0, stereoWorkBuffer, 0, 0, numSamples);
     convScratchBuffer.copyFrom (1, 0, stereoWorkBuffer, 1, 0, numSamples);
     {
@@ -584,7 +756,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     auto* convL = convScratchBuffer.getReadPointer (0);
     auto* convR = convScratchBuffer.getReadPointer (1);
 
-    // Blend Body IR + Monofilament soft saturation
     for (int i = 0; i < numSamples; ++i)
     {
         const float bodyMix = smoothedBodyRes.getNextValue() * 0.35f;
@@ -597,7 +768,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
         workR[i] = std::tanh (r * drive) / std::tanh (drive);
     }
 
-    // Sample-accurate stereo Island Reverb wet/dry crossfade
     reverbScratchBuffer.copyFrom (0, 0, stereoWorkBuffer, 0, 0, numSamples);
     reverbScratchBuffer.copyFrom (1, 0, stereoWorkBuffer, 1, 0, numSamples);
     {
@@ -619,7 +789,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
         const float inL = (workL[i] * (1.0f - wet * 0.35f) + revL[i] * wet) * gain;
         const float inR = (workR[i] * (1.0f - wet * 0.35f) + revR[i] * wet) * gain;
 
-        // 10 Hz DC blocker
         const float outL = inL - dcX1L + dcCoeff * dcY1L;
         dcX1L = inL;
         dcY1L = outL;
@@ -642,7 +811,6 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
         }
     }
 
-    // Update lock-free UI telemetry
     telemetry.packedFrets.store (strummer.getPackedFrets(), std::memory_order_relaxed);
     telemetry.currentStep.store (strummer.getCurrentStepIndex(), std::memory_order_relaxed);
     telemetry.activeRoot.store (strummer.getActiveRootPitchClass(), std::memory_order_relaxed);
