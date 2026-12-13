@@ -10,8 +10,40 @@ constexpr uint32_t kTeal       = 0xFF2DD4BFu;
 constexpr uint32_t kTextMain   = 0xFFF1F5F9u;
 }
 
+void UkeItAudioProcessorEditor::MidiDragHandle::paint (juce::Graphics& g)
+{
+    g.setColour (juce::Colour (kPanelDark));
+    g.fillRoundedRectangle (getLocalBounds().toFloat(), 5.0f);
+    g.setColour (juce::Colour (kGold));
+    g.drawRoundedRectangle (getLocalBounds().toFloat().reduced (0.5f), 5.0f, 1.2f);
+    g.setColour (juce::Colour (kGoldBright));
+    g.setFont (juce::FontOptions (11.5f, juce::Font::bold));
+    g.drawText ("DRAG MIDI", getLocalBounds(), juce::Justification::centred);
+}
+
+void UkeItAudioProcessorEditor::MidiDragHandle::mouseDrag (const juce::MouseEvent& e)
+{
+    if (dragStarted || e.getDistanceFromDragStart() < 6)
+        return;
+
+    dragStarted = true;
+    auto tempFile = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("UkeIt_Groove.mid");
+    juce::MidiFile midiFile;
+    midiFile.setTicksPerQuarterNote (960);
+    midiFile.addTrack (proc.renderCurrentGrooveToMidiSequence (960));
+
+    if (auto out = tempFile.createOutputStream())
+    {
+        out->setPosition (0);
+        out->truncate();
+        midiFile.writeTo (*out);
+    }
+
+    juce::DragAndDropContainer::performExternalDragDropOfFiles ({ tempFile.getFullPathName() }, false);
+}
+
 UkeItAudioProcessorEditor::UkeItAudioProcessorEditor (UkeItAudioProcessor& p)
-    : AudioProcessorEditor (&p), audioProcessor (p)
+    : AudioProcessorEditor (&p), audioProcessor (p), midiDragHandle (p)
 {
     setSize (900, 560);
     setResizable (true, true);
@@ -22,14 +54,33 @@ UkeItAudioProcessorEditor::UkeItAudioProcessorEditor (UkeItAudioProcessor& p)
 
     styleBox.addItemList ({ "String-Band", "Tahitian Bubble", "Slow 'Imene", "Island Reggae" }, 1);
     bodyBox.addItemList ({ "Koa Concert", "Kuki Tamanu 8-Str", "Resonator Banjo" }, 1);
+    playModeBox.addItemList ({ "Strum Mode", "Solo Mode" }, 1);
+    for (int c = 0; c <= 12; ++c)
+        capoBox.addItem ("Capo " + juce::String (c), c + 1);
+
     addAndMakeVisible (styleBox);
     addAndMakeVisible (bodyBox);
+    addAndMakeVisible (playModeBox);
+    addAndMakeVisible (capoBox);
     addAndMakeVisible (strumEnabledBtn);
     addAndMakeVisible (highABtn);
     addAndMakeVisible (brakeBtn);
+    addAndMakeVisible (midiDragHandle);
 
-    styleAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_style", styleBox);
-    bodyAtt  = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_body_type", bodyBox);
+    midiLearnBtn.setColour (juce::TextButton::buttonColourId, juce::Colour (kPanelDark));
+    midiLearnBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (kTeal));
+    midiLearnBtn.onClick = [this]
+    {
+        const bool next = ! audioProcessor.isMidiLearnArmed();
+        audioProcessor.setMidiLearnArmed (next);
+        midiLearnBtn.setButtonText (next ? "Move CC..." : "MIDI Learn");
+    };
+    addAndMakeVisible (midiLearnBtn);
+
+    styleAtt    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_style", styleBox);
+    bodyAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_body_type", bodyBox);
+    playModeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_play_mode", playModeBox);
+    capoAtt     = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_capo", capoBox);
     strumAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, "ukeit_strum_enabled", strumEnabledBtn);
     highAAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, "ukeit_high_a", highABtn);
     brakeAtt = std::make_unique<juce::AudioProcessorValueTreeState::ButtonAttachment> (apvts, "ukeit_ending_brake", brakeBtn);
@@ -90,6 +141,17 @@ void UkeItAudioProcessorEditor::configureKnob (juce::Slider& slider, juce::Label
     label.setJustificationType (juce::Justification::centred);
     label.setColour (juce::Label::textColourId, juce::Colour (kGold));
     addAndMakeVisible (label);
+}
+
+void UkeItAudioProcessorEditor::mouseDown (const juce::MouseEvent& e)
+{
+    if (stepStripBounds.contains (e.getPosition()))
+    {
+        const float cellW = static_cast<float> (stepStripBounds.getWidth()) / 16.0f;
+        const int step = juce::jlimit (0, 15, static_cast<int> ((e.x - stepStripBounds.getX()) / cellW));
+        audioProcessor.cycleGrooveStep (step);
+        repaint (stepStripBounds);
+    }
 }
 
 bool UkeItAudioProcessorEditor::keyPressed (const juce::KeyPress& key)
@@ -207,6 +269,10 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
         g.fillRoundedRectangle (cell, 4.0f);
         g.setColour (juce::Colour (kGold).withAlpha (0.35f));
         g.drawRoundedRectangle (cell, 4.0f, 1.0f);
+        g.setColour (active ? juce::Colour (kBgDark) : juce::Colour (kGoldBright));
+        g.setFont (juce::FontOptions (12.0f, juce::Font::bold));
+        g.drawText (juce::String::charToString (audioProcessor.getGrooveStepChar (s)),
+                    cell.toNearestInt(), juce::Justification::centred);
     }
 }
 
@@ -219,17 +285,23 @@ void UkeItAudioProcessorEditor::resized()
     area.reduce (14, 10);
 
     auto topControls = area.removeFromTop (32);
-    styleBox.setBounds (topControls.removeFromLeft (160).reduced (2));
-    bodyBox.setBounds (topControls.removeFromLeft (165).reduced (2));
-    strumEnabledBtn.setBounds (topControls.removeFromLeft (120).reduced (2));
-    highABtn.setBounds (topControls.removeFromLeft (110).reduced (2));
-    brakeBtn.setBounds (topControls.removeFromLeft (120).reduced (2));
+    styleBox.setBounds (topControls.removeFromLeft (142).reduced (2));
+    bodyBox.setBounds (topControls.removeFromLeft (148).reduced (2));
+    playModeBox.setBounds (topControls.removeFromLeft (108).reduced (2));
+    capoBox.setBounds (topControls.removeFromLeft (86).reduced (2));
+    strumEnabledBtn.setBounds (topControls.removeFromLeft (108).reduced (2));
+    highABtn.setBounds (topControls.removeFromLeft (96).reduced (2));
+    brakeBtn.setBounds (topControls.removeFromLeft (104).reduced (2));
+    midiLearnBtn.setBounds (topControls.removeFromRight (84).reduced (2));
 
     area.removeFromTop (8);
     fretboardBounds = area.removeFromTop (120);
 
     area.removeFromTop (8);
-    stepStripBounds = area.removeFromTop (24);
+    auto stepRow = area.removeFromTop (28);
+    midiDragHandle.setBounds (stepRow.removeFromRight (88).reduced (2, 0));
+    stepRow.removeFromRight (6);
+    stepStripBounds = stepRow;
 
     area.removeFromTop (10);
     auto knobRow = area.removeFromTop (128);

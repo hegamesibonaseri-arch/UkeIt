@@ -15,6 +15,7 @@ public:
     void paint (juce::Graphics&) override;
     void resized() override;
     bool keyPressed (const juce::KeyPress& key) override;
+    void mouseDown (const juce::MouseEvent& e) override;
 
 private:
     void timerCallback() override;
@@ -22,11 +23,25 @@ private:
 
     UkeItAudioProcessor& audioProcessor;
 
+    struct MidiDragHandle : public juce::Component
+    {
+        explicit MidiDragHandle (UkeItAudioProcessor& p) : proc (p) {}
+        void paint (juce::Graphics& g) override;
+        void mouseDrag (const juce::MouseEvent& e) override;
+        void mouseUp (const juce::MouseEvent&) override { dragStarted = false; }
+        UkeItAudioProcessor& proc;
+        bool dragStarted = false;
+    };
+
     juce::ComboBox styleBox;
     juce::ComboBox bodyBox;
+    juce::ComboBox playModeBox;
+    juce::ComboBox capoBox;
     juce::ToggleButton strumEnabledBtn { "Strum Engine" };
     juce::ToggleButton highABtn { "High-A 5th" };
     juce::ToggleButton brakeBtn { "Ending Brake" };
+    juce::TextButton midiLearnBtn { "MIDI Learn" };
+    MidiDragHandle midiDragHandle;
 
     std::array<juce::Slider, 6> knobs;
     std::array<juce::Label, 6> knobLabels;
@@ -34,6 +49,8 @@ private:
 
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> styleAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> bodyAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> playModeAtt;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::ComboBoxAttachment> capoAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> strumAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> highAAtt;
     std::unique_ptr<juce::AudioProcessorValueTreeState::ButtonAttachment> brakeAtt;

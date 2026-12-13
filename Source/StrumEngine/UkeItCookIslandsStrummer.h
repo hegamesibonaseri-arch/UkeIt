@@ -79,6 +79,11 @@ public:
     int getActiveRootPitchClass() const noexcept { return activeRootAtomic.load (std::memory_order_relaxed); }
     bool getActiveIsMinor() const noexcept { return activeMinorAtomic.load (std::memory_order_relaxed); }
 
+    void setCustomStep (int stepIndex, StrokeType stroke) noexcept;
+    StrokeType getStep (int stepIndex) const noexcept;
+    void resetCustomPattern() noexcept { useCustomPattern.store (false, std::memory_order_relaxed); }
+    juce::MidiMessageSequence renderCurrentGrooveToMidiSequence (int ticksPerQuarterNote = 960) const;
+
 private:
     static constexpr size_t kQueueCapacity = 1024;
     static constexpr std::array<int, 4> kOpenStrings = { 67, 60, 64, 69 }; // High-G4, C4, E4, A4
@@ -127,6 +132,9 @@ private:
     std::atomic<uint32_t> packedFretsAtomic { 0x03000000u };
     std::atomic<int> activeRootAtomic { 0 };
     std::atomic<bool> activeMinorAtomic { false };
+    std::array<std::atomic<uint8_t>, 16> customPattern {};
+    std::atomic<bool> useCustomPattern { false };
+    int activeBassPitchClass = -1;
 };
 
 } // namespace ukeit

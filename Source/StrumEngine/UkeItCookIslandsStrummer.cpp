@@ -189,6 +189,7 @@ void UkeItCookIslandsStrummer::rebuildActiveChordFromLatchedNotes() noexcept
     activeRoot = detectedRoot;
     activeIsMinor = detectedMinor;
     activeIsSeventh = detectedSeventh;
+    activeBassPitchClass = lowestNote % 12;
 
     const int third = (activeRoot + (activeIsMinor ? 3 : 4)) % 12;
     const int fifth = (activeRoot + 7) % 12;
@@ -199,13 +200,22 @@ void UkeItCookIslandsStrummer::rebuildActiveChordFromLatchedNotes() noexcept
     {
         const int openNote = kOpenStrings[s] + capoOffset;
         int bestFret = 0;
+        int bestScore = 999;
         for (int f = 0; f <= 7; ++f)
         {
             const int pc = (openNote + f) % 12;
-            if (pc == activeRoot || pc == third || pc == fifth || (activeIsSeventh && pc == seventh))
+            const bool isBassOnC = (s == 1 && pc == activeBassPitchClass);
+            const bool isChordTone = (pc == activeRoot || pc == third || pc == fifth || (activeIsSeventh && pc == seventh));
+            if (isChordTone || isBassOnC)
             {
-                bestFret = f;
-                break;
+                int score = std::abs (f - static_cast<int> (std::round (lastVoicingAvgFret))) * 2;
+                if (isBassOnC)
+                    score -= 4;
+                if (score < bestScore)
+                {
+                    bestScore = score;
+                    bestFret = f;
+                }
             }
         }
         frets[s] = bestFret;
@@ -261,11 +271,61 @@ void UkeItCookIslandsStrummer::handleIncomingMidi (const juce::MidiMessage& msg)
     }
 }
 
+void UkeItCookIslandsStrummer::setCustomStep (int stepIndex, StrokeType stroke) noexcept
+{
+    if (! useCustomPattern.load (std::memory_order_relaxed))
+    {
+        for (int i = 0; i < 16; ++i)
+            customPattern[static_cast<size_t> (i)].store (static_cast<uint8_t> (getPatternStep (i)), std::memory_order_relaxed);
+        useCustomPattern.store (true, std::memory_order_relaxed);
+    }
+    customPattern[static_cast<size_t> (stepIndex & 15)].store (static_cast<uint8_t> (stroke), std::memory_order_relaxed);
+}
+
+StrokeType UkeItCookIslandsStrummer::getStep (int stepIndex) const noexcept
+{
+    return getPatternStep (stepIndex);
+}
+
+juce::MidiMessageSequence UkeItCookIslandsStrummer::renderCurrentGrooveToMidiSequence (int tpqn) const
+{
+    juce::MidiMessageSequence seq;
+    const double stepTicks = static_cast<double> (tpqn) * 0.25;
+    const double strumTicks = stepTicks * 0.14;
+
+    for (int s = 0; s < 16; ++s)
+    {
+        const StrokeType st = getPatternStep (s);
+        if (st == StrokeType::Rest)
+            continue;
+
+        const bool isUp = (st == StrokeType::Up);
+        const bool isShort = (st == StrokeType::Chuck || st == StrokeType::Bubble);
+        const double baseTick = s * stepTicks;
+        const float vel = (st == StrokeType::Chuck) ? 0.58f : (isUp ? 0.74f : 0.86f);
+        const double dur = isShort ? (stepTicks * 0.45) : (stepTicks * 0.92);
+
+        for (int i = 0; i < 4; ++i)
+        {
+            const int course = isUp ? (3 - i) : i;
+            const int note = activeMidiNotes[static_cast<size_t> (course)];
+            const double tOn = baseTick + i * (strumTicks / 3.0);
+            seq.addEvent (juce::MidiMessage::noteOn (1, note, vel), tOn);
+            seq.addEvent (juce::MidiMessage::noteOff (1, note), tOn + dur);
+        }
+    }
+    seq.updateMatchedPairs();
+    return seq;
+}
+
 StrokeType UkeItCookIslandsStrummer::getPatternStep (int stepIndex) const noexcept
 {
     const int s = stepIndex & 15;
     if (endingBrake)
         return (s % 2 == 0) ? StrokeType::Roll : StrokeType::Up;
+
+    if (useCustomPattern.load (std::memory_order_relaxed))
+        return static_cast<StrokeType> (customPattern[static_cast<size_t> (s)].load (std::memory_order_relaxed));
 
     static constexpr std::array<std::array<StrokeType, 16>, 4> kPatterns = {{
         // StringBand (Cook Islands fast island strum)

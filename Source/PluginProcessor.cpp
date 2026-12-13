@@ -151,6 +151,10 @@ UkeItAudioProcessor::UkeItAudioProcessor()
     : AudioProcessor (BusesProperties().withOutput ("Output", juce::AudioChannelSet::stereo(), true)),
       apvts (*this, nullptr, "UkeItParameters", createParameterLayout())
 {
+    for (auto& slot : ccToTargetSlot)
+        slot.store (-1, std::memory_order_relaxed);
+    ccToTargetSlot[1].store (1, std::memory_order_relaxed);  // CC1 Mod Wheel -> Strum Speed offset
+    ccToTargetSlot[11].store (2, std::memory_order_relaxed); // CC11 Expression -> Master Gain
 }
 
 UkeItAudioProcessor::~UkeItAudioProcessor()
@@ -180,6 +184,10 @@ juce::AudioProcessorValueTreeState::ParameterLayout UkeItAudioProcessor::createP
 
     params.push_back (std::make_unique<juce::AudioParameterBool> (
         juce::ParameterID { "ukeit_ending_brake", 1 }, "Ending Brake", false));
+
+    params.push_back (std::make_unique<juce::AudioParameterChoice> (
+        juce::ParameterID { "ukeit_play_mode", 1 }, "Play Mode",
+        juce::StringArray { "Strum", "Solo" }, 0));
 
     params.push_back (std::make_unique<juce::AudioParameterInt> (
         juce::ParameterID { "ukeit_capo", 1 }, "Capo", 0, 12, 0));
@@ -310,6 +318,26 @@ void UkeItAudioProcessor::triggerUiChordAudition (int padIndex, bool isUpstroke)
     pendingAuditionPad.store (clamped, std::memory_order_release);
 }
 
+void UkeItAudioProcessor::cycleGrooveStep (int stepIndex) noexcept
+{
+    const auto cur = static_cast<uint8_t> (strummer.getStep (stepIndex));
+    const auto next = static_cast<ukeit::StrokeType> ((cur + 1) % 6);
+    strummer.setCustomStep (stepIndex, next);
+}
+
+char UkeItAudioProcessor::getGrooveStepChar (int stepIndex) const noexcept
+{
+    switch (strummer.getStep (stepIndex))
+    {
+        case ukeit::StrokeType::Down:   return 'D';
+        case ukeit::StrokeType::Up:     return 'U';
+        case ukeit::StrokeType::Roll:   return 'R';
+        case ukeit::StrokeType::Chuck:  return 'X';
+        case ukeit::StrokeType::Bubble: return 'B';
+        default:                        return '.';
+    }
+}
+
 void UkeItAudioProcessor::processBlockBypassed (juce::AudioBuffer<float>& buffer, juce::MidiBuffer& midiMessages)
 {
     juce::ScopedNoDenormals noDenormals;
@@ -374,9 +402,34 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     const bool brake    = apvts.getRawParameterValue ("ukeit_ending_brake")->load() >= 0.5f;
     const int capo      = static_cast<int> (apvts.getRawParameterValue ("ukeit_capo")->load());
 
-    strummer.setEnabled (strumOn);
+    const bool soloMode = (static_cast<int> (apvts.getRawParameterValue ("ukeit_play_mode")->load()) == 1);
+
+    // Lock-free MIDI CC Learn & CC1/CC11 expression scan
+    for (const auto meta : midiMessages)
+    {
+        const auto msg = meta.getMessage();
+        if (msg.isController())
+        {
+            const int cc = juce::jlimit (0, 127, msg.getControllerNumber());
+            const float val01 = static_cast<float> (msg.getControllerValue()) / 127.0f;
+            const int learnTarget = midiLearnTargetSlot.load (std::memory_order_relaxed);
+            if (learnTarget >= 0 && cc != 64)
+            {
+                ccToTargetSlot[static_cast<size_t> (cc)].store (learnTarget, std::memory_order_relaxed);
+                lastLearnedCc.store (cc, std::memory_order_relaxed);
+                midiLearnTargetSlot.store (-1, std::memory_order_relaxed);
+            }
+            const int slot = ccToTargetSlot[static_cast<size_t> (cc)].load (std::memory_order_relaxed);
+            if (slot == 1)
+                ccModStrumOffsetMs = (val01 - 0.5f) * 24.0f;
+            else if (slot == 2)
+                ccExpressionGain = 0.2f + 0.8f * val01;
+        }
+    }
+
+    strummer.setEnabled (strumOn && ! soloMode);
     strummer.setStyle (static_cast<ukeit::RhythmStyle> (juce::jlimit (0, 3, styleIdx)));
-    strummer.setStrumSpeedMs (apvts.getRawParameterValue ("ukeit_strum_speed")->load());
+    strummer.setStrumSpeedMs (apvts.getRawParameterValue ("ukeit_strum_speed")->load() + ccModStrumOffsetMs);
     strummer.setBubbleGate (apvts.getRawParameterValue ("ukeit_bubble_gate")->load() * 0.01f);
     strummer.setTamanu8String (bodyIdx == 1);
     strummer.setHighAExtension (highA);
@@ -415,7 +468,22 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
         }
     }
 
-    strummer.processMidiBlock (midiMessages, numSamples, hostBpm, hostPlaying, hostPpq);
+    if (! soloMode)
+    {
+        strummer.processMidiBlock (midiMessages, numSamples, hostBpm, hostPlaying, hostPpq);
+    }
+    else if (capo != 0)
+    {
+        juce::MidiBuffer transposed;
+        for (const auto meta : midiMessages)
+        {
+            auto msg = meta.getMessage();
+            if (msg.isNoteOnOrOff())
+                msg.setNoteNumber (juce::jlimit (24, 108, msg.getNoteNumber() + capo));
+            transposed.addEvent (msg, meta.samplePosition);
+        }
+        midiMessages.swapWith (transposed);
+    }
 
     if (const int shift = strummer.consumePendingFretShift(); shift >= 2)
         microArticulations.triggerFretSqueak (juce::jmin (1.0f, static_cast<float> (shift) * 0.25f));

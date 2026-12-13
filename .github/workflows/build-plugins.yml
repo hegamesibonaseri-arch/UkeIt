@@ -30,7 +30,7 @@ jobs:
             artifact_name: UkeIt-Windows-x64
             cmake_extra_args: "-A x64"
             vst3_glob: "build/UkeIt_artefacts/Release/VST3/*.vst3"
-          - os: macos-14
+          - os: macos-15
             artifact_name: UkeIt-macOS-Universal
             cmake_extra_args: "-G Xcode -DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0"
             vst3_glob: "build/UkeIt_artefacts/Release/VST3/*.vst3"

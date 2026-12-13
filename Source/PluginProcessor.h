@@ -60,6 +60,14 @@ public:
     void setActiveChordPadIndex (int idx) noexcept { activeChordPadIndex.store (juce::jlimit (0, 7, idx), std::memory_order_relaxed); }
     int  getActiveChordPadIndex() const noexcept   { return activeChordPadIndex.load (std::memory_order_relaxed); }
 
+    void cycleGrooveStep (int stepIndex) noexcept;
+    char getGrooveStepChar (int stepIndex) const noexcept;
+    juce::MidiMessageSequence renderCurrentGrooveToMidiSequence (int tpqn = 960) const { return strummer.renderCurrentGrooveToMidiSequence (tpqn); }
+
+    void setMidiLearnArmed (bool armed) noexcept { midiLearnTargetSlot.store (armed ? 1 : -1, std::memory_order_relaxed); }
+    bool isMidiLearnArmed() const noexcept       { return midiLearnTargetSlot.load (std::memory_order_relaxed) >= 0; }
+    int  getLastLearnedCc() const noexcept       { return lastLearnedCc.load (std::memory_order_relaxed); }
+
     static juce::AudioProcessorValueTreeState::ParameterLayout createParameterLayout();
 
 private:
@@ -160,6 +168,13 @@ private:
     std::atomic<int> activeChordPadIndex { 0 };
     std::atomic<int> pendingAuditionPad { -1 };
     std::atomic<bool> pendingAuditionUp { false };
+
+    // Step 4: Lock-free 128-slot MIDI CC Learn & Expression
+    std::array<std::atomic<int>, 128> ccToTargetSlot {};
+    std::atomic<int> midiLearnTargetSlot { -1 };
+    std::atomic<int> lastLearnedCc { -1 };
+    float ccExpressionGain = 1.0f;
+    float ccModStrumOffsetMs = 0.0f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UkeItAudioProcessor)
 };
