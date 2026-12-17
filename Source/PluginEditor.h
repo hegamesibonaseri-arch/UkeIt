@@ -51,6 +51,7 @@ private:
     void refreshPresetLabel();
     void toggleABState();
     void openWavFileChooser();
+    void cycleMidiLearnTarget();
 
     UkeItAudioProcessor& audioProcessor;
     UkeItStudioLookAndFeel studioLnf;
@@ -66,13 +67,14 @@ private:
     juce::TextButton nextPresetBtn { ">" };
     juce::TextButton abBtn { "A/B" };
 
-    // Performance Toggles & Hybrid WAV
+    // Performance Toggles, Groove Reset, Hybrid WAV & MIDI Learn
     juce::ToggleButton strumEnabledBtn { "STRUM ENGINE" };
     juce::ToggleButton highABtn { "HIGH-A 5TH" };
     juce::ToggleButton brakeBtn { "ENDING BRAKE" };
+    juce::TextButton resetGrooveBtn { "RESET GROOVE" };
     juce::TextButton loadWavBtn { "+ WAV" };
     juce::TextButton clearWavBtn { "SYNTH" };
-    juce::TextButton midiLearnBtn { "MIDI LEARN" };
+    juce::TextButton midiLearnBtn { "LEARN: SPEED" };
     MidiDragHandle midiDragHandle;
 
     // 6 Rotary Macro Knobs
@@ -94,7 +96,6 @@ private:
 
     std::unique_ptr<juce::FileChooser> fileChooser;
 
-    // A/B Compare State
     juce::ValueTree savedStateA;
     juce::ValueTree savedStateB;
     bool usingSlotB = false;
@@ -105,12 +106,15 @@ private:
     juce::Rectangle<int> stepStripBounds;
     juce::Rectangle<int> statusBarBounds;
 
-    // Cached Telemetry
+    // Cached Telemetry & Animation Decay
     uint32_t cachedFrets = 0x03000000u;
     uint8_t cachedActivity = 0;
+    std::array<float, 4> stringGlow { 0.0f, 0.0f, 0.0f, 0.0f };
     int cachedStep = 0;
+    float stepPulse = 0.0f;
     int cachedRoot = 0;
     bool cachedMinor = false;
+    uint8_t cachedStroke = 1;
     double cachedBpm = 124.0;
     bool cachedHostSync = false;
     float cachedPeakL = 0.0f;

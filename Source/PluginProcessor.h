@@ -18,6 +18,7 @@ struct UkeItUiTelemetry
     std::atomic<int>      currentStep { 0 };
     std::atomic<int>      activeRoot { 0 };
     std::atomic<bool>     activeMinor { false };
+    std::atomic<uint8_t>  lastStroke { 1 };
     std::atomic<double>   currentBpm { 124.0 };
     std::atomic<bool>     hostSyncActive { false };
 };
@@ -46,7 +47,6 @@ public:
     bool isMidiEffect() const override { return false; }
     double getTailLengthSeconds() const override { return 2.5; }
 
-    // Step 5: Built-in Factory Presets
     int getNumPrograms() override { return 1; }
     int getNumFactoryPresets() const noexcept { return 6; }
     int getCurrentProgram() override { return currentProgramIndex.load (std::memory_order_relaxed); }
@@ -67,14 +67,22 @@ public:
     int  getActiveChordPadIndex() const noexcept   { return activeChordPadIndex.load (std::memory_order_relaxed); }
 
     void cycleGrooveStep (int stepIndex) noexcept;
+    void resetGroovePattern() noexcept { strummer.resetCustomPattern(); }
     char getGrooveStepChar (int stepIndex) const noexcept;
-    juce::MidiMessageSequence renderCurrentGrooveToMidiSequence (int tpqn = 960) const { return strummer.renderCurrentGrooveToMidiSequence (tpqn); }
+    juce::MidiMessageSequence renderCurrentGrooveToMidiSequence (int tpqn = 960) const
+    {
+        return strummer.renderCurrentGrooveToMidiSequence (tpqn, telemetry.currentBpm.load (std::memory_order_relaxed));
+    }
 
-    void setMidiLearnArmed (bool armed) noexcept { midiLearnTargetSlot.store (armed ? 1 : -1, std::memory_order_relaxed); }
-    bool isMidiLearnArmed() const noexcept       { return midiLearnTargetSlot.load (std::memory_order_relaxed) >= 0; }
-    int  getLastLearnedCc() const noexcept       { return lastLearnedCc.load (std::memory_order_relaxed); }
+    // MIDI Learn target slots: 1 = Strum Speed, 2 = Master Gain, 3 = Body Res, 4 = Island Verb
+    void setMidiLearnTarget (int targetSlot) noexcept { midiLearnTargetSlot.store (targetSlot, std::memory_order_relaxed); }
+    int  getMidiLearnTarget() const noexcept          { return midiLearnTargetSlot.load (std::memory_order_relaxed); }
+    int  getLastLearnedCc() const noexcept            { return lastLearnedCc.load (std::memory_order_relaxed); }
+    int  getCcAssignedTarget (int cc) const noexcept
+    {
+        return ccToTargetSlot[static_cast<size_t> (juce::jlimit (0, 127, cc))].load (std::memory_order_relaxed);
+    }
 
-    // Step 5: Hybrid WAV Sample Loader (Message thread load, lock-free audio thread read)
     bool loadCustomSampleFromFile (const juce::File& file);
     void clearCustomSample() noexcept;
     bool hasCustomSample() const noexcept { return activeSampleSlot.load (std::memory_order_acquire) >= 0; }
@@ -114,6 +122,7 @@ private:
         static constexpr int kMaxDelay = 4096;
         std::array<float, kMaxDelay> delayLine {};
         int writeIndex = 0;
+        double fractionalPeriod = 100.0;
         int periodSamples = 100;
         float lpState = 0.0f;
         float lpCoeff = 0.35f;
@@ -126,13 +135,15 @@ private:
         uint32_t rng = 0x13579BDFu;
         StringDispersionAllpass dispersion;
 
-        // Hybrid WAV sample playback fields
+        // Hybrid WAV sample playback + velocity brightness & fade envelope
         bool usingSample = false;
         double samplePos = 0.0;
         double sampleRateRatio = 1.0;
         float sampleGain = 0.0f;
         float sampleEnv = 0.0f;
         float sampleEnvDecay = 0.9995f;
+        float sampleLpState = 0.0f;
+        float sampleLpCoeff = 0.5f;
 
         void prepare (double sampleRate) noexcept;
         void reset() noexcept;
@@ -174,7 +185,6 @@ private:
     std::array<UkuleleStringVoice, kNumVoices> voices;
     MicroArticulationSynth microArticulations;
 
-    // Double-buffered WAV sample slots for safe lock-free swapping
     std::array<CustomSampleBuffer, 2> sampleSlots;
     std::atomic<int> activeSampleSlot { -1 };
     juce::SpinLock sampleMetaLock;
@@ -214,6 +224,8 @@ private:
     std::atomic<int> lastLearnedCc { -1 };
     float ccExpressionGain = 1.0f;
     float ccModStrumOffsetMs = 0.0f;
+    float ccBodyResOffset = 0.0f;
+    float ccVerbOffset = 0.0f;
 
     JUCE_DECLARE_NON_COPYABLE_WITH_LEAK_DETECTOR (UkeItAudioProcessor)
 };

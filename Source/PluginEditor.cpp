@@ -39,32 +39,34 @@ void UkeItStudioLookAndFeel::drawRotarySlider (juce::Graphics& g, int x, int y, 
     const float cy       = static_cast<float> (y) + static_cast<float> (height) * 0.5f;
     const float angle    = rotaryStartAngle + sliderPos * (rotaryEndAngle - rotaryStartAngle);
 
-    // Inner dark brushed dial
+    // Subtle outer gold halo when knob has value
+    if (sliderPos > 0.02f)
+    {
+        g.setColour (juce::Colour (kGoldBright).withAlpha (0.08f + 0.10f * sliderPos));
+        g.fillEllipse (cx - radius - 3.0f, cy - radius - 3.0f, diameter + 6.0f, diameter + 6.0f);
+    }
+
     g.setColour (juce::Colour (0xFF14161Cu));
     g.fillEllipse (cx - radius + 5.0f, cy - radius + 5.0f, diameter - 10.0f, diameter - 10.0f);
     g.setColour (juce::Colour (0xFF2D3342u));
     g.drawEllipse (cx - radius + 5.0f, cy - radius + 5.0f, diameter - 10.0f, diameter - 10.0f, 1.2f);
 
-    // Background arc track
     juce::Path bgArc;
     bgArc.addCentredArc (cx, cy, radius, radius, 0.0f, rotaryStartAngle, rotaryEndAngle, true);
     g.setColour (juce::Colour (0xFF2A2F3Cu));
     g.strokePath (bgArc, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    // Gold value arc
     juce::Path valArc;
     valArc.addCentredArc (cx, cy, radius, radius, 0.0f, rotaryStartAngle, angle, true);
     g.setColour (juce::Colour (kGoldBright));
     g.strokePath (valArc, juce::PathStrokeType (4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
 
-    // Pointer tick
     const float pLen = radius - 10.0f;
     const float px = cx + std::sin (angle) * pLen;
     const float py = cy - std::cos (angle) * pLen;
     g.setColour (juce::Colour (kGoldBright));
     g.fillEllipse (px - 2.5f, py - 2.5f, 5.0f, 5.0f);
 
-    // Center value readout
     g.setColour (juce::Colour (kTextMain));
     g.setFont (juce::FontOptions (12.5f, juce::Font::bold));
     g.drawText (slider.getTextFromValue (slider.getValue()),
@@ -81,7 +83,6 @@ void UkeItStudioLookAndFeel::drawComboBox (juce::Graphics& g, int width, int hei
     g.setColour (juce::Colour (kGold).withAlpha (0.38f));
     g.drawRoundedRectangle (bounds.reduced (0.5f), 5.0f, 1.0f);
 
-    // Small gold chevron
     juce::Path arrow;
     const float ax = static_cast<float> (width) - 14.0f;
     const float ay = static_cast<float> (height) * 0.5f - 2.0f;
@@ -100,7 +101,6 @@ void UkeItStudioLookAndFeel::drawToggleButton (juce::Graphics& g, juce::ToggleBu
     g.setColour (on ? juce::Colour (kTeal) : juce::Colour (0xFF333948u));
     g.drawRoundedRectangle (r, 5.0f, 1.0f);
 
-    // LED indicator dot
     const float dotY = r.getCentreY() - 3.5f;
     g.setColour (on ? juce::Colour (kTeal) : juce::Colour (0xFF475569u));
     g.fillEllipse (r.getX() + 7.0f, dotY, 7.0f, 7.0f);
@@ -201,6 +201,13 @@ UkeItAudioProcessorEditor::UkeItAudioProcessorEditor (UkeItAudioProcessor& p)
     abBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (kGoldBright));
     abBtn.onClick = [this] { toggleABState(); };
 
+    resetGrooveBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (kTextMuted));
+    resetGrooveBtn.onClick = [this]
+    {
+        audioProcessor.resetGroovePattern();
+        repaint (stepStripBounds);
+    };
+
     loadWavBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (kGoldBright));
     loadWavBtn.onClick = [this] { openWavFileChooser(); };
 
@@ -212,18 +219,13 @@ UkeItAudioProcessorEditor::UkeItAudioProcessorEditor (UkeItAudioProcessor& p)
     };
 
     midiLearnBtn.setColour (juce::TextButton::textColourOffId, juce::Colour (kTeal));
-    midiLearnBtn.onClick = [this]
-    {
-        const bool next = ! audioProcessor.isMidiLearnArmed();
-        audioProcessor.setMidiLearnArmed (next);
-        midiLearnBtn.setButtonText (next ? "MOVE CC..." : "MIDI LEARN");
-    };
+    midiLearnBtn.onClick = [this] { cycleMidiLearnTarget(); };
 
     for (auto* c : std::initializer_list<juce::Component*> {
              &styleBox, &bodyBox, &playModeBox, &capoBox, &scaleBox,
              &prevPresetBtn, &presetNameLabel, &nextPresetBtn, &abBtn,
-             &strumEnabledBtn, &highABtn, &brakeBtn, &loadWavBtn, &clearWavBtn,
-             &midiLearnBtn, &midiDragHandle })
+             &strumEnabledBtn, &highABtn, &brakeBtn, &resetGrooveBtn,
+             &loadWavBtn, &clearWavBtn, &midiLearnBtn, &midiDragHandle })
         addAndMakeVisible (*c);
 
     styleAtt    = std::make_unique<juce::AudioProcessorValueTreeState::ComboBoxAttachment> (apvts, "ukeit_style", styleBox);
@@ -268,6 +270,10 @@ UkeItAudioProcessorEditor::UkeItAudioProcessorEditor (UkeItAudioProcessor& p)
         {
             const bool upstroke = juce::ModifierKeys::getCurrentModifiers().isShiftDown();
             audioProcessor.triggerUiChordAudition (idx, upstroke);
+            for (int p = 0; p < 8; ++p)
+                chordPads[static_cast<size_t> (p)].setColour (
+                    juce::TextButton::buttonColourId,
+                    juce::Colour (p == idx ? 0xFF28303Fu : kCellDark));
             repaint();
         };
         addAndMakeVisible (btn);
@@ -329,6 +335,27 @@ void UkeItAudioProcessorEditor::toggleABState()
     }
 }
 
+void UkeItAudioProcessorEditor::cycleMidiLearnTarget()
+{
+    // Cycles target slot: 1 (Speed) -> 3 (Body) -> 4 (Verb) -> 2 (Gain)
+    const int cur = audioProcessor.getMidiLearnTarget();
+    int nextTarget = 1;
+    const int lastCc = audioProcessor.getLastLearnedCc();
+    if (cur < 0)
+    {
+        nextTarget = (lastCc >= 0 && audioProcessor.getCcAssignedTarget (lastCc) > 0)
+                     ? audioProcessor.getCcAssignedTarget (lastCc) : 1;
+    }
+    else if (cur == 1) nextTarget = 3;
+    else if (cur == 3) nextTarget = 4;
+    else if (cur == 4) nextTarget = 2;
+    else               nextTarget = 1;
+
+    audioProcessor.setMidiLearnTarget (nextTarget);
+    const char* name = (nextTarget == 1) ? "LEARN: SPEED" : ((nextTarget == 3) ? "LEARN: BODY" : ((nextTarget == 4) ? "LEARN: VERB" : "LEARN: GAIN"));
+    midiLearnBtn.setButtonText (name);
+}
+
 void UkeItAudioProcessorEditor::openWavFileChooser()
 {
     fileChooser = std::make_unique<juce::FileChooser> ("Select Ukulele Pluck WAV Sample", juce::File {}, "*.wav;*.aiff;*.flac");
@@ -376,35 +403,65 @@ void UkeItAudioProcessorEditor::timerCallback()
     const int step       = t.currentStep.load (std::memory_order_relaxed);
     const int root       = t.activeRoot.load (std::memory_order_relaxed);
     const bool minor     = t.activeMinor.load (std::memory_order_relaxed);
+    const uint8_t stroke = t.lastStroke.load (std::memory_order_relaxed);
     const double bpm     = t.currentBpm.load (std::memory_order_relaxed);
     const bool sync      = t.hostSyncActive.load (std::memory_order_relaxed);
     const float pL       = t.peakOutL.load (std::memory_order_relaxed);
     const float pR       = t.peakOutR.load (std::memory_order_relaxed);
 
-    if (frets != cachedFrets || act != cachedActivity)
+    bool fretDirty = (frets != cachedFrets || act != cachedActivity);
+    cachedFrets = frets;
+    cachedActivity = act;
+
+    for (size_t s = 0; s < 4; ++s)
     {
-        cachedFrets = frets;
-        cachedActivity = act;
-        repaint (fretboardBounds);
+        if ((act & (1u << s)) != 0)
+        {
+            stringGlow[s] = 1.0f;
+            fretDirty = true;
+        }
+        else if (stringGlow[s] > 0.01f)
+        {
+            stringGlow[s] *= 0.82f;
+            fretDirty = true;
+        }
+        else
+        {
+            stringGlow[s] = 0.0f;
+        }
     }
+    if (fretDirty)
+        repaint (fretboardBounds);
 
     if (step != cachedStep)
     {
         cachedStep = step;
+        stepPulse = 1.0f;
+        repaint (stepStripBounds);
+    }
+    else if (stepPulse > 0.01f)
+    {
+        stepPulse *= 0.84f;
         repaint (stepStripBounds);
     }
 
-    if (root != cachedRoot || minor != cachedMinor || std::abs (bpm - cachedBpm) > 0.2 || sync != cachedHostSync)
+    if (root != cachedRoot || minor != cachedMinor || stroke != cachedStroke || std::abs (bpm - cachedBpm) > 0.2 || sync != cachedHostSync)
     {
         cachedRoot = root;
         cachedMinor = minor;
+        cachedStroke = stroke;
         cachedBpm = bpm;
         cachedHostSync = sync;
         repaint (statusBarBounds);
     }
 
-    if (! audioProcessor.isMidiLearnArmed() && midiLearnBtn.getButtonText() == "MOVE CC...")
-        midiLearnBtn.setButtonText ("CC " + juce::String (audioProcessor.getLastLearnedCc()));
+    if (audioProcessor.getMidiLearnTarget() < 0 && audioProcessor.getLastLearnedCc() >= 0)
+    {
+        const int cc = audioProcessor.getLastLearnedCc();
+        const int slot = audioProcessor.getCcAssignedTarget (cc);
+        const char* sName = (slot == 1) ? "SPD" : ((slot == 3) ? "BDY" : ((slot == 4) ? "VRB" : "OUT"));
+        midiLearnBtn.setButtonText ("CC" + juce::String (cc) + "->" + sName);
+    }
 
     cachedPeakL = juce::jmax (pL, cachedPeakL * 0.85f);
     cachedPeakR = juce::jmax (pR, cachedPeakR * 0.85f);
@@ -460,11 +517,20 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
     g.drawText ("LIVE FRETBOARD (G4 - C4 - E4 - A4)", fretboardBounds.getX(), fretboardBounds.getY() - 18, 280, 16, juce::Justification::centredLeft);
     g.drawText ("16-STEP GROOVE SEQUENCER  —  CLICK STEP TO EDIT (D / U / R / X / B / .)", stepStripBounds.getX(), stepStripBounds.getY() - 18, 520, 16, juce::Justification::centredLeft);
 
-    // Tier 2: 12-Fret Woodgrain Fretboard
-    juce::ColourGradient woodGrad (juce::Colour (0xFF4A2B18u), 0.0f, static_cast<float> (fretboardBounds.getY()),
-                                   juce::Colour (0xFF28160Cu), 0.0f, static_cast<float> (fretboardBounds.getBottom()), false);
+    // Tier 2: 12-Fret Woodgrain Fretboard with subtle grain lines & animated string vibration
+    juce::ColourGradient woodGrad (juce::Colour (0xFF4E2D19u), 0.0f, static_cast<float> (fretboardBounds.getY()),
+                                   juce::Colour (0xFF25140Au), 0.0f, static_cast<float> (fretboardBounds.getBottom()), false);
     g.setGradientFill (woodGrad);
     g.fillRoundedRectangle (fretboardBounds.toFloat(), 8.0f);
+
+    g.setColour (juce::Colour (0xFF1A0D06u).withAlpha (0.35f));
+    for (int line = 1; line < 7; ++line)
+    {
+        const float gy = fretboardBounds.getY() + line * (fretboardBounds.getHeight() / 7.0f);
+        g.drawHorizontalLine (static_cast<int> (gy), static_cast<float> (fretboardBounds.getX() + 6),
+                              static_cast<float> (fretboardBounds.getRight() - 6));
+    }
+
     g.setColour (juce::Colour (kGold).withAlpha (0.55f));
     g.drawRoundedRectangle (fretboardBounds.toFloat(), 8.0f, 1.4f);
 
@@ -472,7 +538,6 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
     const float startX = static_cast<float> (fretboardBounds.getX() + 34);
     const float fretW  = static_cast<float> (fretboardBounds.getWidth() - 48) / static_cast<float> (numFrets);
 
-    // 5th, 7th, 10th pearl inlays
     for (int inlay : { 5, 7, 10 })
     {
         const float ix = startX + (static_cast<float> (inlay) - 0.5f) * fretW;
@@ -481,7 +546,6 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
         g.fillEllipse (ix - 6.0f, iy - 6.0f, 12.0f, 12.0f);
     }
 
-    // Fret wires + fret numbers
     for (int f = 0; f <= numFrets; ++f)
     {
         const float x = startX + f * fretW;
@@ -497,17 +561,18 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
         }
     }
 
-    // Strings & active fret dots
     static constexpr std::array<const char*, 4> kStrNames = { "G4", "C4", "E4", "A4" };
     const float strTop = static_cast<float> (fretboardBounds.getY() + 24);
     const float strGap = static_cast<float> (fretboardBounds.getHeight() - 38) / 3.0f;
 
     for (int s = 0; s < 4; ++s)
     {
-        const float y = strTop + s * strGap;
-        const bool lit = (cachedActivity & (1u << s)) != 0;
-        g.setColour (lit ? juce::Colour (kGoldBright) : juce::Colour (0xFFDCE6F2u).withAlpha (0.80f));
-        g.drawLine (startX, y, startX + numFrets * fretW, y, lit ? 2.2f : (s == 1 ? 1.8f : 1.3f));
+        const float glow = stringGlow[static_cast<size_t> (s)];
+        const float y = strTop + s * strGap + std::sin (glow * 18.0f) * glow * 2.2f;
+        const bool lit = glow > 0.05f;
+        g.setColour (lit ? juce::Colour (kGoldBright).interpolatingWith (juce::Colour (0xFFDCE6F2u), 1.0f - glow)
+                         : juce::Colour (0xFFDCE6F2u).withAlpha (0.80f));
+        g.drawLine (startX, y, startX + numFrets * fretW, y, lit ? (1.5f + glow * 1.4f) : (s == 1 ? 1.8f : 1.3f));
 
         g.setColour (juce::Colour (kGold));
         g.setFont (juce::FontOptions (11.0f, juce::Font::bold));
@@ -523,14 +588,14 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
         {
             const float dotX = startX + (static_cast<float> (fret) - 0.5f) * fretW;
             const auto dotCol = (s == 3 && fret == 5) ? juce::Colour (kTeal) : juce::Colour (kGoldBright);
-            g.setColour (dotCol.withAlpha (0.35f));
-            g.fillEllipse (dotX - 10.0f, y - 10.0f, 20.0f, 20.0f);
+            g.setColour (dotCol.withAlpha (0.20f + 0.25f * glow));
+            g.fillEllipse (dotX - 11.0f, y - 11.0f, 22.0f, 22.0f);
             g.setColour (dotCol);
             g.fillEllipse (dotX - 6.5f, y - 6.5f, 13.0f, 13.0f);
         }
     }
 
-    // Tier 3: 16-Step Sequencer Cells
+    // Tier 3: 16-Step Sequencer Cells with smooth playhead pulse
     const float cellW = static_cast<float> (stepStripBounds.getWidth()) / 16.0f;
     for (int s = 0; s < 16; ++s)
     {
@@ -539,7 +604,8 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
                                             cellW - 4.0f,
                                             static_cast<float> (stepStripBounds.getHeight()));
         const bool active = (s == cachedStep);
-        g.setColour (active ? juce::Colour (kTeal).withAlpha (0.28f) : juce::Colour (kCellDark));
+        const float alphaBoost = active ? (0.18f + 0.18f * stepPulse) : 0.0f;
+        g.setColour (active ? juce::Colour (kTeal).withAlpha (alphaBoost) : juce::Colour (kCellDark));
         g.fillRoundedRectangle (cell, 5.0f);
         g.setColour (active ? juce::Colour (kTeal) : juce::Colour (kGold).withAlpha (0.28f));
         g.drawRoundedRectangle (cell, 5.0f, active ? 1.8f : 1.0f);
@@ -549,7 +615,7 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
                     cell.toNearestInt(), juce::Justification::centred);
     }
 
-    // Bottom Status Telemetry Bar
+    // Bottom Status Telemetry Bar with stroke badge
     g.setColour (juce::Colour (kHeaderBg));
     g.fillRect (statusBarBounds);
     g.setColour (juce::Colour (kGold).withAlpha (0.25f));
@@ -558,9 +624,10 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
     static constexpr std::array<const char*, 12> kNoteNames = { "C","C#","D","Eb","E","F","F#","G","Ab","A","Bb","B" };
     const juce::String chordStr = juce::String (kNoteNames[static_cast<size_t> (juce::jlimit (0, 11, cachedRoot))])
                                 + (cachedMinor ? " MINOR" : " MAJOR");
-    const juce::String leftStatus = "READY  •  CHORD: " + chordStr + "  •  " + audioProcessor.getCustomSampleLabel();
+    const char* strokeTag = (cachedStroke == 2) ? "UP" : ((cachedStroke == 3) ? "ROLL" : ((cachedStroke == 4) ? "CHUCK" : ((cachedStroke == 5) ? "BUBBLE" : "DOWN")));
+    const juce::String leftStatus = "READY [" + juce::String (strokeTag) + "]  •  " + chordStr + "  •  " + audioProcessor.getCustomSampleLabel();
     const juce::String midStatus  = "TEMPO: " + juce::String (cachedBpm, 1) + " BPM  •  " + (cachedHostSync ? "DAW SYNC" : "INTERNAL CLOCK");
-    const juce::String rightStatus = "KAVEA MUSIK  •  VST3 / AU  •  v1.0.0";
+    const juce::String rightStatus = "KAVEA MUSIK  •  VST3 / STANDALONE  •  v1.0.0";
 
     g.setColour (juce::Colour (kTextMuted));
     g.setFont (juce::FontOptions (10.5f, juce::Font::bold));
@@ -576,7 +643,7 @@ void UkeItAudioProcessorEditor::resized()
     statusBarBounds = area.removeFromBottom (26);
 
     auto header = area.removeFromTop (84).reduced (12, 6);
-    header.removeFromLeft (195); // Brand logo space
+    header.removeFromLeft (195);
     meterBounds = header.removeFromRight (110).reduced (4, 16);
 
     auto headerRow1 = header.removeFromTop (32);
@@ -588,21 +655,22 @@ void UkeItAudioProcessorEditor::resized()
     presetNameLabel.setBounds (headerRow1.reduced (2));
 
     auto headerRow2 = header.removeFromTop (32);
-    strumEnabledBtn.setBounds (headerRow2.removeFromLeft (112).reduced (2));
-    highABtn.setBounds (headerRow2.removeFromLeft (98).reduced (2));
-    brakeBtn.setBounds (headerRow2.removeFromLeft (108).reduced (2));
-    playModeBox.setBounds (headerRow2.removeFromLeft (98).reduced (2));
-    capoBox.setBounds (headerRow2.removeFromLeft (78).reduced (2));
-    scaleBox.setBounds (headerRow2.removeFromRight (66).reduced (2));
-    clearWavBtn.setBounds (headerRow2.removeFromRight (56).reduced (2));
-    loadWavBtn.setBounds (headerRow2.removeFromRight (58).reduced (2));
+    strumEnabledBtn.setBounds (headerRow2.removeFromLeft (108).reduced (2));
+    highABtn.setBounds (headerRow2.removeFromLeft (94).reduced (2));
+    brakeBtn.setBounds (headerRow2.removeFromLeft (104).reduced (2));
+    resetGrooveBtn.setBounds (headerRow2.removeFromLeft (96).reduced (2));
+    playModeBox.setBounds (headerRow2.removeFromLeft (94).reduced (2));
+    capoBox.setBounds (headerRow2.removeFromLeft (74).reduced (2));
+    scaleBox.setBounds (headerRow2.removeFromRight (64).reduced (2));
+    clearWavBtn.setBounds (headerRow2.removeFromRight (54).reduced (2));
+    loadWavBtn.setBounds (headerRow2.removeFromRight (56).reduced (2));
 
     area.reduce (14, 6);
 
-    area.removeFromTop (18); // Fretboard label
+    area.removeFromTop (18);
     fretboardBounds = area.removeFromTop (132);
 
-    area.removeFromTop (24); // Sequencer label
+    area.removeFromTop (24);
     auto stepRow = area.removeFromTop (34);
     midiDragHandle.setBounds (stepRow.removeFromRight (88).reduced (2, 0));
     stepRow.removeFromRight (6);
@@ -621,7 +689,7 @@ void UkeItAudioProcessorEditor::resized()
 
     area.removeFromTop (10);
     auto padRow = area.removeFromTop (64);
-    midiLearnBtn.setBounds (padRow.removeFromRight (92).reduced (4));
+    midiLearnBtn.setBounds (padRow.removeFromRight (108).reduced (4));
     const int padW = padRow.getWidth() / 8;
     for (size_t i = 0; i < 8; ++i)
         chordPads[i].setBounds (padRow.removeFromLeft (padW).reduced (3));

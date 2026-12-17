@@ -22,6 +22,7 @@ void UkeItAudioProcessor::UkuleleStringVoice::reset() noexcept
     usingSample = false;
     samplePos = 0.0;
     sampleEnv = 0.0f;
+    sampleLpState = 0.0f;
     dispersion.reset();
 }
 
@@ -31,7 +32,6 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
     midiNote = note;
     const double freqHz = 440.0 * std::pow (2.0, (static_cast<double> (note) - 69.0) / 12.0);
 
-    // Subtle stereo spread across register
     const float pan = juce::jlimit (-0.35f, 0.35f, (static_cast<float> (note - 66) / 18.0f) * 0.28f);
     panL = std::cos ((pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f);
     panR = std::sin ((pan + 1.0f) * juce::MathConstants<float>::pi * 0.25f);
@@ -44,6 +44,8 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
         sampleRateRatio = juce::jlimit (0.25, 4.0, pitchRatio * (customSample->sampleRate / juce::jmax (8000.0, sampleRate)));
         sampleGain = juce::jlimit (0.08f, 1.0f, velocity) * (isChuck ? 0.42f : 0.78f);
         sampleEnv = 1.0f;
+        sampleLpState = 0.0f;
+        sampleLpCoeff = juce::jlimit (0.12f, 0.95f, isChuck ? 0.25f : (0.25f + 0.65f * velocity));
         const double targetT60 = isChuck ? 0.065 : (1.5 + 0.6 * velocity);
         sampleEnvDecay = static_cast<float> (std::pow (0.001, 1.0 / juce::jmax (64.0, targetT60 * sampleRate)));
         envelope = sampleGain;
@@ -52,7 +54,8 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
     }
 
     usingSample = false;
-    periodSamples = juce::jlimit (8, kMaxDelay - 2, static_cast<int> (std::round (sampleRate / juce::jmax (50.0, freqHz))));
+    fractionalPeriod = juce::jlimit (8.0, static_cast<double> (kMaxDelay - 3), sampleRate / juce::jmax (50.0, freqHz));
+    periodSamples = static_cast<int> (std::floor (fractionalPeriod));
 
     const float amp = juce::jlimit (0.05f, 1.0f, velocity) * (isChuck ? 0.35f : 0.65f);
     for (int i = 0; i < periodSamples; ++i)
@@ -73,7 +76,7 @@ void UkeItAudioProcessor::UkuleleStringVoice::triggerPluck (int note, float velo
     dispersion.coeff = isUpstroke ? 0.13f : 0.09f;
 
     const double targetT60 = isChuck ? 0.065 : (1.35 + 0.55 * velocity);
-    const double loopsPerSec = sampleRate / static_cast<double> (periodSamples);
+    const double loopsPerSec = sampleRate / fractionalPeriod;
     decayGain = static_cast<float> (std::pow (0.001, 1.0 / juce::jmax (1.0, targetT60 * loopsPerSec)));
     decayGain = juce::jlimit (0.80f, 0.9985f, decayGain);
 
@@ -96,7 +99,8 @@ inline float UkeItAudioProcessor::UkuleleStringVoice::processSample (float sympa
             return 0.0f;
         }
         const size_t idx0 = static_cast<size_t> (samplePos);
-        if (idx0 + 1 >= customSample->mono.size() || sampleEnv < 1.0e-4f)
+        const size_t n = customSample->mono.size();
+        if (idx0 + 1 >= n || sampleEnv < 1.0e-4f)
         {
             active = false;
             return 0.0f;
@@ -104,15 +108,30 @@ inline float UkeItAudioProcessor::UkuleleStringVoice::processSample (float sympa
         const float frac = static_cast<float> (samplePos - static_cast<double> (idx0));
         const float s0 = customSample->mono[idx0];
         const float s1 = customSample->mono[idx0 + 1];
-        const float out = (s0 + frac * (s1 - s0)) * sampleGain * sampleEnv;
+        float raw = s0 + frac * (s1 - s0);
+
+        // Smooth 32-sample head fade-in and 64-sample tail fade-out to prevent clicks
+        if (idx0 < 32)
+            raw *= static_cast<float> (idx0) / 32.0f;
+        const size_t remaining = (n - 1) - idx0;
+        if (remaining < 64)
+            raw *= static_cast<float> (remaining) / 64.0f;
+
+        sampleLpState += sampleLpCoeff * (raw - sampleLpState);
+        const float out = sampleLpState * sampleGain * sampleEnv;
         samplePos += sampleRateRatio;
         sampleEnv *= sampleEnvDecay;
         envelope = sampleGain * sampleEnv;
         return out;
     }
 
-    const int readIndex = (writeIndex - periodSamples + kMaxDelay) % kMaxDelay;
-    const float delayed = delayLine[static_cast<size_t> (readIndex)];
+    // Fractional-delay linear interpolation for accurate pitch across frets and capos
+    const double exactRead = static_cast<double> (writeIndex) - fractionalPeriod + static_cast<double> (kMaxDelay);
+    const int idxA = static_cast<int> (std::floor (exactRead)) % kMaxDelay;
+    const int idxB = (idxA + 1) % kMaxDelay;
+    const float fFrac = static_cast<float> (exactRead - std::floor (exactRead));
+    const float delayed = delayLine[static_cast<size_t> (idxA)] * (1.0f - fFrac)
+                        + delayLine[static_cast<size_t> (idxB)] * fFrac;
 
     lpState += (1.0f - lpCoeff) * (delayed - lpState);
     const float dispersed = dispersion.process (lpState + sympatheticIn);
@@ -196,7 +215,7 @@ UkeItAudioProcessor::UkeItAudioProcessor()
 
     for (auto& slot : ccToTargetSlot)
         slot.store (-1, std::memory_order_relaxed);
-    ccToTargetSlot[1].store (1, std::memory_order_relaxed);  // CC1 Mod Wheel -> Strum Speed offset
+    ccToTargetSlot[1].store (1, std::memory_order_relaxed);  // CC1 Mod Wheel -> Strum Speed
     ccToTargetSlot[11].store (2, std::memory_order_relaxed); // CC11 Expression -> Master Gain
 }
 
@@ -293,12 +312,12 @@ void UkeItAudioProcessor::setCurrentProgram (int index)
     };
 
     static constexpr std::array<PresetDef, 6> kPresets = {{
-        { 0, 1, 0, 0, false, false, 45.0f, 22.0f, 35.0f, 55.0f, 24.0f, 0.0f }, // Traditional Cook Islands
-        { 1, 1, 0, 0, true,  false, 38.0f, 16.0f, 52.0f, 40.0f, 18.0f, 0.0f }, // Tahitian Bubble Fast
-        { 2, 0, 0, 0, false, false, 62.0f, 36.0f, 20.0f, 78.0f, 42.0f, 0.0f }, // Slow 'Imene Ballad
-        { 0, 1, 0, 2, true,  false, 58.0f, 24.0f, 44.0f, 62.0f, 34.0f, 0.0f }, // Kuki Tamanu 8-Str Shimmer
-        { 3, 2, 0, 0, false, false, 42.0f, 18.0f, 58.0f, 35.0f, 28.0f, 0.0f }, // Island Reggae Skank
-        { 0, 0, 1, 0, false, false, 52.0f, 20.0f, 25.0f, 65.0f, 30.0f, 0.0f }  // Solo Acoustic Pluck
+        { 0, 1, 0, 0, false, false, 45.0f, 22.0f, 35.0f, 55.0f, 24.0f, 0.0f },
+        { 1, 1, 0, 0, true,  false, 38.0f, 16.0f, 52.0f, 40.0f, 18.0f, 0.0f },
+        { 2, 0, 0, 0, false, false, 62.0f, 36.0f, 20.0f, 78.0f, 42.0f, 0.0f },
+        { 0, 1, 0, 2, true,  false, 58.0f, 24.0f, 44.0f, 62.0f, 34.0f, 0.0f },
+        { 3, 2, 0, 0, false, false, 42.0f, 18.0f, 58.0f, 35.0f, 28.0f, 0.0f },
+        { 0, 0, 1, 0, false, false, 52.0f, 20.0f, 25.0f, 65.0f, 30.0f, 0.0f }
     }};
 
     const auto& pr = kPresets[static_cast<size_t> (idx)];
@@ -434,10 +453,10 @@ void UkeItAudioProcessor::prepareToPlay (double sampleRate, int samplesPerBlock)
     smoothedMasterGain.reset (currentSampleRate, 0.015);
     smoothedMasterGain.setCurrentAndTargetValue (1.0f);
 
-    smoothedBodyRes.reset (currentSampleRate, 0.020);
+    smoothedBodyRes.reset (currentSampleRate, 0.025);
     smoothedBodyRes.setCurrentAndTargetValue (0.45f);
 
-    smoothedIslandVerb.reset (currentSampleRate, 0.020);
+    smoothedIslandVerb.reset (currentSampleRate, 0.025);
     smoothedIslandVerb.setCurrentAndTargetValue (0.24f);
 
     smoothedMonoSnap.reset (currentSampleRate, 0.020);
@@ -586,7 +605,7 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
             const int cc = juce::jlimit (0, 127, msg.getControllerNumber());
             const float val01 = static_cast<float> (msg.getControllerValue()) / 127.0f;
             const int learnTarget = midiLearnTargetSlot.load (std::memory_order_relaxed);
-            if (learnTarget >= 0 && cc != 64)
+            if (learnTarget > 0 && cc != 64)
             {
                 ccToTargetSlot[static_cast<size_t> (cc)].store (learnTarget, std::memory_order_relaxed);
                 lastLearnedCc.store (cc, std::memory_order_relaxed);
@@ -597,6 +616,10 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
                 ccModStrumOffsetMs = (val01 - 0.5f) * 24.0f;
             else if (slot == 2)
                 ccExpressionGain = 0.2f + 0.8f * val01;
+            else if (slot == 3)
+                ccBodyResOffset = (val01 - 0.5f) * 40.0f;
+            else if (slot == 4)
+                ccVerbOffset = (val01 - 0.5f) * 40.0f;
         }
     }
 
@@ -660,10 +683,13 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     if (const int shift = strummer.consumePendingFretShift(); shift >= 2)
         microArticulations.triggerFretSqueak (juce::jmin (1.0f, static_cast<float> (shift) * 0.25f));
 
+    const float targetRes  = juce::jlimit (0.0f, 100.0f, apvts.getRawParameterValue ("ukeit_body_res")->load() + ccBodyResOffset) * 0.01f;
+    const float targetVerb = juce::jlimit (0.0f, 100.0f, apvts.getRawParameterValue ("ukeit_island_verb")->load() + ccVerbOffset) * 0.01f;
+
     hostBypassMix.setTargetValue (1.0f);
     smoothedMasterGain.setTargetValue (juce::Decibels::decibelsToGain (apvts.getRawParameterValue ("ukeit_master_out")->load()) * ccExpressionGain);
-    smoothedBodyRes.setTargetValue (apvts.getRawParameterValue ("ukeit_body_res")->load() * 0.01f);
-    smoothedIslandVerb.setTargetValue (apvts.getRawParameterValue ("ukeit_island_verb")->load() * 0.01f);
+    smoothedBodyRes.setTargetValue (targetRes);
+    smoothedIslandVerb.setTargetValue (targetVerb);
     smoothedMonoSnap.setTargetValue (apvts.getRawParameterValue ("ukeit_mono_snap")->load() * 0.01f);
 
     stereoWorkBuffer.clear (0, numSamples);
@@ -691,6 +717,14 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
                 const int ch = msg.getChannel();
                 const bool isUp = (ch == 2);
                 const bool isChuck = (ch == 3);
+
+                // In Solo Mode, damp previous solo voices for smooth monophonic legato feel
+                if (soloMode)
+                {
+                    for (auto& prev : voices)
+                        if (prev.active)
+                            prev.dampen();
+                }
 
                 size_t chosen = 0;
                 float lowestEnv = 1.0e9f;
@@ -815,6 +849,7 @@ void UkeItAudioProcessor::processSubBlock (juce::AudioBuffer<float>& buffer, juc
     telemetry.currentStep.store (strummer.getCurrentStepIndex(), std::memory_order_relaxed);
     telemetry.activeRoot.store (strummer.getActiveRootPitchClass(), std::memory_order_relaxed);
     telemetry.activeMinor.store (strummer.getActiveIsMinor(), std::memory_order_relaxed);
+    telemetry.lastStroke.store (static_cast<uint8_t> (strummer.getLastStrokeType()), std::memory_order_relaxed);
     telemetry.stringActivityMask.store (activeMask, std::memory_order_relaxed);
     telemetry.peakOutL.store (peakL, std::memory_order_relaxed);
     telemetry.peakOutR.store (peakR, std::memory_order_relaxed);

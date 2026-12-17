@@ -1,188 +1,201 @@
 #include "UkeItCookIslandsStrummer.h"
+#include <algorithm>
 #include <cmath>
 
 namespace ukeit
 {
 
-void UkeItCookIslandsStrummer::prepare (double sampleRate, int /*maxBlockSize*/)
+namespace
 {
-    currentSampleRate = juce::jmax (8000.0, sampleRate);
-    scratchMidiBuffer.ensureSize (16384);
-    smoothedBpm.reset (currentSampleRate, 0.020);
-    smoothedBpm.setCurrentAndTargetValue (124.0);
+constexpr std::array<int, 4> kGceaOpenNotes { 67, 60, 64, 69 };
+}
+
+UkeItCookIslandsStrummer::UkeItCookIslandsStrummer()
+{
+    heldNotes.fill (false);
+    sustainedNotes.fill (false);
+    for (auto& s : customPattern)
+        s.store (static_cast<uint8_t> (StrokeType::Rest), std::memory_order_relaxed);
+    updateChordVoicingFromManual (0, false, false);
+}
+
+void UkeItCookIslandsStrummer::prepare (double newSampleRate, int newMaxBlockSize) noexcept
+{
+    sampleRate = juce::jmax (8000.0, newSampleRate);
+    maxBlockSize = juce::jmax (64, newMaxBlockSize);
     reset();
 }
 
 void UkeItCookIslandsStrummer::reset() noexcept
 {
-    absoluteSamplePos = 0;
-    internalPhaseSamples = 0.0;
-    lastStepTriggered = -1;
+    heldNotes.fill (false);
+    sustainedNotes.fill (false);
     sustainPedalDown = false;
-    physicallyHeldNotes.fill (false);
-    latchedNotes.fill (false);
-    soundingMidiNotes.fill (false);
-    chordActive = false;
-    pendingFretShift = 0;
-
-    for (auto& ev : eventQueue)
-        ev.active = false;
-
-    scratchMidiBuffer.clear();
+    heldNoteCount = 0;
+    stepAccumulatorBeats = 0.0;
+    stepCounter = 0;
+    wasPlaying = false;
+    lastPpq = -1.0;
+    queueCount = 0;
+    pendingOffCount = 0;
+    currentStepAtomic.store (0, std::memory_order_relaxed);
 }
 
-void UkeItCookIslandsStrummer::setEnabled (bool enabled) noexcept
+float UkeItCookIslandsStrummer::nextHumanRandom (float scale) noexcept
 {
-    isEnabled = enabled;
+    rngState = rngState * 1664525u + 1013904223u;
+    const float unit = (static_cast<float> (rngState >> 8) * (1.0f / 8388608.0f)) - 1.0f; // [-1, 1]
+    return unit * scale;
 }
 
-void UkeItCookIslandsStrummer::enqueueEvent (const ScheduledStrumEvent& ev) noexcept
+void UkeItCookIslandsStrummer::setEnabled (bool shouldEnable) noexcept        { enabled = shouldEnable; }
+void UkeItCookIslandsStrummer::setStyle (RhythmStyle newStyle) noexcept         { style = newStyle; }
+void UkeItCookIslandsStrummer::setStrumSpeedMs (float speedMs) noexcept        { strumSpeedMs = juce::jlimit (6.0f, 80.0f, speedMs); }
+void UkeItCookIslandsStrummer::setBubbleGate (float gate01) noexcept           { bubbleGate = juce::jlimit (0.15f, 1.0f, gate01); }
+void UkeItCookIslandsStrummer::setTamanu8String (bool isEnabled) noexcept     { tamanu8String = isEnabled; }
+void UkeItCookIslandsStrummer::setHighAExtension (bool isEnabled) noexcept   { highAExtension = isEnabled; }
+void UkeItCookIslandsStrummer::setEndingBrake (bool isEnabled) noexcept      { endingBrake = isEnabled; }
+void UkeItCookIslandsStrummer::setHumanizeAmount (float amount01) noexcept   { humanizeAmount = juce::jlimit (0.0f, 1.0f, amount01); }
+
+void UkeItCookIslandsStrummer::setCapo (int semitones) noexcept
 {
-    for (auto& slot : eventQueue)
+    const int clamped = juce::jlimit (0, 12, semitones);
+    if (clamped != capoOffset)
     {
-        if (! slot.active)
-        {
-            slot = ev;
-            slot.active = true;
-            return;
-        }
+        capoOffset = clamped;
+        applyVoicingToMidiNotes (currentFrets);
     }
 }
 
-void UkeItCookIslandsStrummer::flushAllActiveNotes (juce::MidiBuffer& outMidi, int sampleOffset) noexcept
+void UkeItCookIslandsStrummer::setCustomStep (int stepIndex, StrokeType stroke) noexcept
 {
-    for (int n = 0; n < 128; ++n)
+    if (! useCustomPattern.load (std::memory_order_relaxed))
     {
-        if (soundingMidiNotes[static_cast<size_t> (n)])
-        {
-            outMidi.addEvent (juce::MidiMessage::noteOff (1, n), sampleOffset);
-            soundingMidiNotes[static_cast<size_t> (n)] = false;
-        }
+        for (int i = 0; i < 16; ++i)
+            customPattern[static_cast<size_t> (i)].store (static_cast<uint8_t> (getPatternStep (i)), std::memory_order_relaxed);
+        useCustomPattern.store (true, std::memory_order_relaxed);
     }
-
-    for (auto& ev : eventQueue)
-        ev.active = false;
+    customPattern[static_cast<size_t> (stepIndex & 15)].store (static_cast<uint8_t> (stroke), std::memory_order_relaxed);
 }
 
-void UkeItCookIslandsStrummer::updateVoicingFretDelta (const std::array<int, 4>& frets) noexcept
+StrokeType UkeItCookIslandsStrummer::getStep (int stepIndex) const noexcept
 {
-    const float avgFret = 0.25f * static_cast<float> (frets[0] + frets[1] + frets[2] + frets[3]);
-    const int delta = static_cast<int> (std::round (std::abs (avgFret - lastVoicingAvgFret)));
-    if (delta >= 2)
-        pendingFretShift = delta;
+    return getPatternStep (stepIndex);
+}
 
-    lastVoicingAvgFret = avgFret;
+void UkeItCookIslandsStrummer::applyVoicingToMidiNotes (const std::array<int, 4>& frets) noexcept
+{
+    currentFrets = frets;
+    uint32_t packed = 0;
+    float sumFrets = 0.0f;
 
-    const uint32_t packed =
-        (static_cast<uint32_t> (frets[0] & 0xFF)) |
-        (static_cast<uint32_t> (frets[1] & 0xFF) << 8) |
-        (static_cast<uint32_t> (frets[2] & 0xFF) << 16) |
-        (static_cast<uint32_t> (frets[3] & 0xFF) << 24);
+    for (size_t s = 0; s < 4; ++s)
+    {
+        const int f = juce::jlimit (0, 12, frets[s]);
+        packed |= (static_cast<uint32_t> (f) & 0xFFu) << (s * 8);
+        sumFrets += static_cast<float> (f);
+
+        int openNote = kGceaOpenNotes[s] + capoOffset;
+        if (s == 3 && highAExtension && f >= 5)
+            openNote += 12;
+
+        activeMidiNotes[s] = juce::jlimit (36, 96, openNote + f);
+    }
+
+    lastVoicingAvgFret = sumFrets * 0.25f;
     packedFretsAtomic.store (packed, std::memory_order_relaxed);
 }
 
-void UkeItCookIslandsStrummer::triggerManualChord (int rootPitchClass, bool isMinor, bool isSeventh, bool isUpstroke)
+void UkeItCookIslandsStrummer::updateChordVoicingFromManual (int rootPitchClass, bool isMinor, bool isSeventh) noexcept
 {
     activeRoot = ((rootPitchClass % 12) + 12) % 12;
     activeIsMinor = isMinor;
     activeIsSeventh = isSeventh;
-
-    // Build chord target pitch classes
-    const int third = (activeRoot + (activeIsMinor ? 3 : 4)) % 12;
-    const int fifth = (activeRoot + 7) % 12;
-    const int seventh = (activeRoot + 10) % 12;
-
-    std::array<int, 4> frets { 0, 0, 0, 0 };
-    for (size_t s = 0; s < 4; ++s)
-    {
-        const int openNote = kOpenStrings[s] + capoOffset;
-        int bestFret = 0;
-        int bestDist = 99;
-        for (int f = 0; f <= 7; ++f)
-        {
-            const int pc = (openNote + f) % 12;
-            const bool isTone = (pc == activeRoot || pc == third || pc == fifth || (activeIsSeventh && pc == seventh));
-            if (isTone)
-            {
-                const int dist = std::abs (f - static_cast<int> (std::round (lastVoicingAvgFret)));
-                if (dist < bestDist)
-                {
-                    bestDist = dist;
-                    bestFret = f;
-                }
-            }
-        }
-        frets[s] = bestFret;
-        activeMidiNotes[s] = juce::jlimit (24, 108, openNote + bestFret);
-    }
-
-    if (highAExtension && frets[3] < 5)
-    {
-        frets[3] = 5;
-        activeMidiNotes[3] = juce::jlimit (24, 108, kOpenStrings[3] + capoOffset + 5);
-    }
-
-    activeFrets = frets;
+    activeBassPitchClass = activeRoot;
     activeRootAtomic.store (activeRoot, std::memory_order_relaxed);
     activeMinorAtomic.store (activeIsMinor, std::memory_order_relaxed);
-    updateVoicingFretDelta (activeFrets);
 
-    scheduleStrumStroke (absoluteSamplePos, isUpstroke ? StrokeType::Up : StrokeType::Down, smoothedBpm.getCurrentValue());
-}
-
-void UkeItCookIslandsStrummer::rebuildActiveChordFromLatchedNotes() noexcept
-{
-    uint16_t pitchMask = 0;
-    int lowestNote = 127;
-    int noteCount = 0;
-
-    for (int n = 0; n < 128; ++n)
+    // Classic open/handy Cook Islands ukulele shapes (G-C-E-A frets)
+    std::array<int, 4> frets { 0, 0, 0, 3 };
+    if (activeRoot == 0 && ! activeIsMinor)      frets = { 0, 0, 0, 3 }; // C
+    else if (activeRoot == 7 && ! activeIsMinor && ! activeIsSeventh) frets = { 0, 2, 3, 2 }; // G
+    else if (activeRoot == 7 && activeIsSeventh) frets = { 0, 2, 1, 2 }; // G7
+    else if (activeRoot == 9 && activeIsMinor)   frets = { 2, 0, 0, 0 }; // Am
+    else if (activeRoot == 5 && ! activeIsMinor) frets = { 2, 0, 1, 0 }; // F
+    else if (activeRoot == 2 && ! activeIsMinor) frets = { 2, 2, 2, 0 }; // D
+    else if (activeRoot == 4 && activeIsMinor)   frets = { 0, 4, 3, 2 }; // Em
+    else if (activeRoot == 2 && activeIsMinor)   frets = { 2, 2, 1, 0 }; // Dm
+    else
     {
-        if (latchedNotes[static_cast<size_t> (n)])
+        const int third = (activeRoot + (activeIsMinor ? 3 : 4)) % 12;
+        const int fifth = (activeRoot + 7) % 12;
+        const int seventh = (activeRoot + 10) % 12;
+        for (size_t s = 0; s < 4; ++s)
         {
-            pitchMask |= static_cast<uint16_t> (1u << (n % 12));
-            if (n < lowestNote)
-                lowestNote = n;
-            ++noteCount;
+            const int openNote = kGceaOpenNotes[s] + capoOffset;
+            int bestFret = 0;
+            int bestScore = 999;
+            for (int f = 0; f <= 7; ++f)
+            {
+                const int pc = (openNote + f) % 12;
+                if (pc == activeRoot || pc == third || pc == fifth || (activeIsSeventh && pc == seventh))
+                {
+                    const int score = std::abs (f - static_cast<int> (std::round (lastVoicingAvgFret))) * 2;
+                    if (score < bestScore)
+                    {
+                        bestScore = score;
+                        bestFret = f;
+                    }
+                }
+            }
+            frets[s] = bestFret;
         }
     }
 
-    chordActive = (noteCount > 0);
-    if (! chordActive)
+    const int fretDelta = static_cast<int> (std::round (std::abs (
+        static_cast<float> (frets[0] + frets[1] + frets[2] + frets[3]) * 0.25f - lastVoicingAvgFret)));
+    if (fretDelta >= 1)
+        pendingFretShiftAtomic.fetch_add (fretDelta, std::memory_order_relaxed);
+
+    applyVoicingToMidiNotes (frets);
+}
+
+void UkeItCookIslandsStrummer::updateChordVoicingFromNotes (const int* notes, int count) noexcept
+{
+    if (count <= 0)
         return;
+
+    int lowestNote = 127;
+    std::array<bool, 12> pcs {};
+    pcs.fill (false);
+    for (int i = 0; i < count; ++i)
+    {
+        lowestNote = juce::jmin (lowestNote, notes[i]);
+        pcs[static_cast<size_t> (((notes[i] % 12) + 12) % 12)] = true;
+    }
 
     int detectedRoot = lowestNote % 12;
     bool detectedMinor = false;
     bool detectedSeventh = false;
 
-    // 12-bit barrel-rotation chord recognizer
-    for (int root = 0; root < 12; ++root)
+    for (int r = 0; r < 12; ++r)
     {
-        uint16_t rotated = 0;
-        for (int b = 0; b < 12; ++b)
+        if (pcs[static_cast<size_t> (r)] && pcs[static_cast<size_t> ((r + 7) % 12)])
         {
-            if (pitchMask & (1u << ((root + b) % 12)))
-                rotated |= static_cast<uint16_t> (1u << b);
-        }
-
-        const bool hasMaj3 = (rotated & (1u << 4)) != 0;
-        const bool hasMin3 = (rotated & (1u << 3)) != 0;
-        const bool hasP5   = (rotated & (1u << 7)) != 0;
-        const bool hasMin7 = (rotated & (1u << 10)) != 0;
-
-        if (hasMaj3 && hasP5)
-        {
-            detectedRoot = root;
-            detectedMinor = false;
-            detectedSeventh = hasMin7;
-            break;
-        }
-        if (hasMin3 && hasP5)
-        {
-            detectedRoot = root;
-            detectedMinor = true;
-            detectedSeventh = hasMin7;
-            break;
+            if (pcs[static_cast<size_t> ((r + 4) % 12)])
+            {
+                detectedRoot = r;
+                detectedMinor = false;
+                detectedSeventh = pcs[static_cast<size_t> ((r + 10) % 12)];
+                break;
+            }
+            if (pcs[static_cast<size_t> ((r + 3) % 12)])
+            {
+                detectedRoot = r;
+                detectedMinor = true;
+                detectedSeventh = pcs[static_cast<size_t> ((r + 10) % 12)];
+                break;
+            }
         }
     }
 
@@ -190,6 +203,8 @@ void UkeItCookIslandsStrummer::rebuildActiveChordFromLatchedNotes() noexcept
     activeIsMinor = detectedMinor;
     activeIsSeventh = detectedSeventh;
     activeBassPitchClass = lowestNote % 12;
+    activeRootAtomic.store (activeRoot, std::memory_order_relaxed);
+    activeMinorAtomic.store (activeIsMinor, std::memory_order_relaxed);
 
     const int third = (activeRoot + (activeIsMinor ? 3 : 4)) % 12;
     const int fifth = (activeRoot + 7) % 12;
@@ -198,7 +213,7 @@ void UkeItCookIslandsStrummer::rebuildActiveChordFromLatchedNotes() noexcept
     std::array<int, 4> frets { 0, 0, 0, 0 };
     for (size_t s = 0; s < 4; ++s)
     {
-        const int openNote = kOpenStrings[s] + capoOffset;
+        const int openNote = kGceaOpenNotes[s] + capoOffset;
         int bestFret = 0;
         int bestScore = 999;
         for (int f = 0; f <= 7; ++f)
@@ -219,79 +234,139 @@ void UkeItCookIslandsStrummer::rebuildActiveChordFromLatchedNotes() noexcept
             }
         }
         frets[s] = bestFret;
-        activeMidiNotes[s] = juce::jlimit (24, 108, openNote + bestFret);
     }
 
-    if (highAExtension && frets[3] < 5)
-    {
-        frets[3] = 5;
-        activeMidiNotes[3] = juce::jlimit (24, 108, kOpenStrings[3] + capoOffset + 5);
-    }
+    const int fretDelta = static_cast<int> (std::round (std::abs (
+        static_cast<float> (frets[0] + frets[1] + frets[2] + frets[3]) * 0.25f - lastVoicingAvgFret)));
+    if (fretDelta >= 1)
+        pendingFretShiftAtomic.fetch_add (fretDelta, std::memory_order_relaxed);
 
-    activeFrets = frets;
-    activeRootAtomic.store (activeRoot, std::memory_order_relaxed);
-    activeMinorAtomic.store (activeIsMinor, std::memory_order_relaxed);
-    updateVoicingFretDelta (activeFrets);
+    applyVoicingToMidiNotes (frets);
 }
 
-void UkeItCookIslandsStrummer::handleIncomingMidi (const juce::MidiMessage& msg)
+void UkeItCookIslandsStrummer::triggerManualChord (int rootPitchClass, bool isMinor, bool isSeventh, bool isUpstroke) noexcept
 {
-    if (msg.isController() && msg.getControllerNumber() == 64)
+    updateChordVoicingFromManual (rootPitchClass, isMinor, isSeventh);
+    scheduleStrokeAt (isUpstroke ? StrokeType::Up : StrokeType::Down, 0, 0.85f, 124.0);
+}
+
+StrokeType UkeItCookIslandsStrummer::getPatternStep (int stepIndex) const noexcept
+{
+    const int s = stepIndex & 15;
+    if (endingBrake)
+        return (s % 2 == 0) ? StrokeType::Roll : StrokeType::Up;
+
+    if (useCustomPattern.load (std::memory_order_relaxed))
+        return static_cast<StrokeType> (customPattern[static_cast<size_t> (s)].load (std::memory_order_relaxed));
+
+    switch (style)
     {
-        const bool nowDown = (msg.getControllerValue() >= 64);
-        if (sustainPedalDown && ! nowDown)
+        case RhythmStyle::StringBand:
         {
-            for (size_t n = 0; n < 128; ++n)
-            {
-                if (latchedNotes[n] && ! physicallyHeldNotes[n])
-                    latchedNotes[n] = false;
-            }
-            rebuildActiveChordFromLatchedNotes();
+            static constexpr std::array<StrokeType, 16> kPat = {
+                StrokeType::Down, StrokeType::Rest, StrokeType::Down, StrokeType::Up,
+                StrokeType::Chuck, StrokeType::Up, StrokeType::Down, StrokeType::Up,
+                StrokeType::Down, StrokeType::Rest, StrokeType::Down, StrokeType::Up,
+                StrokeType::Chuck, StrokeType::Up, StrokeType::Roll, StrokeType::Up
+            };
+            return kPat[static_cast<size_t> (s)];
         }
-        sustainPedalDown = nowDown;
+        case RhythmStyle::TahitianBubble:
+        {
+            static constexpr std::array<StrokeType, 16> kPat = {
+                StrokeType::Bubble, StrokeType::Up, StrokeType::Bubble, StrokeType::Up,
+                StrokeType::Chuck, StrokeType::Up, StrokeType::Bubble, StrokeType::Up,
+                StrokeType::Bubble, StrokeType::Up, StrokeType::Bubble, StrokeType::Up,
+                StrokeType::Chuck, StrokeType::Up, StrokeType::Roll, StrokeType::Up
+            };
+            return kPat[static_cast<size_t> (s)];
+        }
+        case RhythmStyle::SlowImene:
+        {
+            static constexpr std::array<StrokeType, 16> kPat = {
+                StrokeType::Roll, StrokeType::Rest, StrokeType::Rest, StrokeType::Up,
+                StrokeType::Down, StrokeType::Rest, StrokeType::Up, StrokeType::Rest,
+                StrokeType::Roll, StrokeType::Rest, StrokeType::Rest, StrokeType::Up,
+                StrokeType::Down, StrokeType::Rest, StrokeType::Up, StrokeType::Rest
+            };
+            return kPat[static_cast<size_t> (s)];
+        }
+        case RhythmStyle::IslandReggae:
+        default:
+        {
+            static constexpr std::array<StrokeType, 16> kPat = {
+                StrokeType::Rest, StrokeType::Chuck, StrokeType::Rest, StrokeType::Up,
+                StrokeType::Rest, StrokeType::Chuck, StrokeType::Rest, StrokeType::Up,
+                StrokeType::Rest, StrokeType::Chuck, StrokeType::Rest, StrokeType::Up,
+                StrokeType::Rest, StrokeType::Chuck, StrokeType::Roll, StrokeType::Up
+            };
+            return kPat[static_cast<size_t> (s)];
+        }
+    }
+}
+
+void UkeItCookIslandsStrummer::scheduleStrokeAt (StrokeType stroke, int baseSampleOffset, float baseVelocity, double bpm)
+{
+    if (stroke == StrokeType::Rest)
         return;
-    }
 
-    if (msg.isNoteOn())
+    lastStrokeAtomic.store (static_cast<uint8_t> (stroke), std::memory_order_relaxed);
+
+    const double safeBpm = juce::jlimit (40.0, 260.0, bpm);
+    const double stepSamples = (60.0 / safeBpm) * 0.25 * sampleRate;
+    const float speedScale = strumSpeedMs / 22.0f;
+    const double strumSpanSamples = juce::jlimit (24.0, stepSamples * 0.65,
+        (stroke == StrokeType::Roll ? 55.0 : 22.0) * speedScale * (sampleRate / 1000.0));
+
+    const bool reverseOrder = (stroke == StrokeType::Up);
+    const bool isChuck = (stroke == StrokeType::Chuck);
+    const bool isBubble = (stroke == StrokeType::Bubble);
+
+    const float gateDurScale = isChuck ? 0.22f : (isBubble ? (0.25f + 0.45f * bubbleGate) : 0.85f);
+    const int gateSamples = juce::jmax (128, static_cast<int> (stepSamples * gateDurScale));
+
+    const int courseCount = tamanu8String ? 4 : 4;
+    for (int i = 0; i < courseCount; ++i)
     {
-        const auto n = static_cast<size_t> (juce::jlimit (0, 127, msg.getNoteNumber()));
-        physicallyHeldNotes[n] = true;
-        latchedNotes[n] = true;
-        rebuildActiveChordFromLatchedNotes();
-    }
-    else if (msg.isNoteOff())
-    {
-        const auto n = static_cast<size_t> (juce::jlimit (0, 127, msg.getNoteNumber()));
-        physicallyHeldNotes[n] = false;
-        if (! sustainPedalDown)
+        if (queueCount >= kMaxScheduledEvents)
+            break;
+
+        const int s = reverseOrder ? (3 - i) : i;
+        const float timingJitter = nextHumanRandom (humanizeAmount * 5.5f) * static_cast<float> (sampleRate / 1000.0);
+        const int noteOnOffset = juce::jmax (0,
+            static_cast<int> (baseSampleOffset + (static_cast<double> (i) * strumSpanSamples) / 3.0 + timingJitter));
+
+        const float accent = (i == 0 && ! reverseOrder) ? 1.06f : (isChuck ? 0.68f : 0.96f);
+        const float velJitter = 1.0f + nextHumanRandom (humanizeAmount * 0.11f);
+        const float vel = juce::jlimit (0.05f, 1.0f, baseVelocity * accent * velJitter);
+
+        ScheduledStrumEvent ev;
+        ev.sampleOffset = noteOnOffset;
+        ev.midiNote = activeMidiNotes[static_cast<size_t> (s)];
+        ev.velocity = vel;
+        ev.stroke = stroke;
+        ev.isNoteOn = true;
+        ev.midiChannel = reverseOrder ? 2 : (isChuck ? 3 : 1);
+        scheduledQueue[queueCount++] = ev;
+
+        if (pendingOffCount < kMaxPendingOffs)
         {
-            latchedNotes[n] = false;
-            rebuildActiveChordFromLatchedNotes();
+            ActiveNoteOff off;
+            off.samplesRemaining = noteOnOffset + gateSamples;
+            off.midiNote = ev.midiNote;
+            off.midiChannel = isBubble ? 4 : 1;
+            pendingOffs[pendingOffCount++] = off;
         }
     }
 }
 
-void UkeItCookIslandsStrummer::setCustomStep (int stepIndex, StrokeType stroke) noexcept
-{
-    if (! useCustomPattern.load (std::memory_order_relaxed))
-    {
-        for (int i = 0; i < 16; ++i)
-            customPattern[static_cast<size_t> (i)].store (static_cast<uint8_t> (getPatternStep (i)), std::memory_order_relaxed);
-        useCustomPattern.store (true, std::memory_order_relaxed);
-    }
-    customPattern[static_cast<size_t> (stepIndex & 15)].store (static_cast<uint8_t> (stroke), std::memory_order_relaxed);
-}
-
-StrokeType UkeItCookIslandsStrummer::getStep (int stepIndex) const noexcept
-{
-    return getPatternStep (stepIndex);
-}
-
-juce::MidiMessageSequence UkeItCookIslandsStrummer::renderCurrentGrooveToMidiSequence (int tpqn) const
+juce::MidiMessageSequence UkeItCookIslandsStrummer::renderCurrentGrooveToMidiSequence (int tpqn, double bpm) const
 {
     juce::MidiMessageSequence seq;
-    const double stepTicks = static_cast<double> (tpqn) * 0.25;
-    const double strumTicks = stepTicks * 0.14;
+    const double safeTpqn = static_cast<double> (juce::jmax (24, tpqn));
+    const double stepTicks = safeTpqn * 0.25;
+    const double msToTicks = (safeTpqn * (bpm / 60.0)) / 1000.0;
+    const double strumTicks = juce::jmin (stepTicks * 0.5, static_cast<double> (strumSpeedMs) * msToTicks);
 
     for (int s = 0; s < 16; ++s)
     {
@@ -303,7 +378,7 @@ juce::MidiMessageSequence UkeItCookIslandsStrummer::renderCurrentGrooveToMidiSeq
         const bool isShort = (st == StrokeType::Chuck || st == StrokeType::Bubble);
         const double baseTick = s * stepTicks;
         const float vel = (st == StrokeType::Chuck) ? 0.58f : (isUp ? 0.74f : 0.86f);
-        const double dur = isShort ? (stepTicks * 0.45) : (stepTicks * 0.92);
+        const double dur = isShort ? (stepTicks * (0.25 + 0.45 * bubbleGate)) : (stepTicks * 0.88);
 
         for (int i = 0; i < 4; ++i)
         {
@@ -318,208 +393,193 @@ juce::MidiMessageSequence UkeItCookIslandsStrummer::renderCurrentGrooveToMidiSeq
     return seq;
 }
 
-StrokeType UkeItCookIslandsStrummer::getPatternStep (int stepIndex) const noexcept
+void UkeItCookIslandsStrummer::processMidiBlock (juce::MidiBuffer& midiMessages, int numSamples,
+                                                double bpm, bool isPlaying, double ppqPosition)
 {
-    const int s = stepIndex & 15;
-    if (endingBrake)
-        return (s % 2 == 0) ? StrokeType::Roll : StrokeType::Up;
-
-    if (useCustomPattern.load (std::memory_order_relaxed))
-        return static_cast<StrokeType> (customPattern[static_cast<size_t> (s)].load (std::memory_order_relaxed));
-
-    static constexpr std::array<std::array<StrokeType, 16>, 4> kPatterns = {{
-        // StringBand (Cook Islands fast island strum)
-        { StrokeType::Down, StrokeType::Rest, StrokeType::Down, StrokeType::Up,
-          StrokeType::Chuck, StrokeType::Up, StrokeType::Down, StrokeType::Up,
-          StrokeType::Down, StrokeType::Rest, StrokeType::Down, StrokeType::Up,
-          StrokeType::Chuck, StrokeType::Up, StrokeType::Roll, StrokeType::Up },
-        // TahitianBubble (muted staccato bubble groove)
-        { StrokeType::Bubble, StrokeType::Up, StrokeType::Bubble, StrokeType::Up,
-          StrokeType::Chuck, StrokeType::Up, StrokeType::Bubble, StrokeType::Up,
-          StrokeType::Bubble, StrokeType::Up, StrokeType::Bubble, StrokeType::Up,
-          StrokeType::Chuck, StrokeType::Up, StrokeType::Bubble, StrokeType::Up },
-        // SlowImene (warm hymn ballad)
-        { StrokeType::Down, StrokeType::Rest, StrokeType::Rest, StrokeType::Rest,
-          StrokeType::Down, StrokeType::Rest, StrokeType::Up, StrokeType::Rest,
-          StrokeType::Rest, StrokeType::Rest, StrokeType::Up, StrokeType::Rest,
-          StrokeType::Down, StrokeType::Rest, StrokeType::Up, StrokeType::Rest },
-        // IslandReggae (offbeat skank)
-        { StrokeType::Rest, StrokeType::Rest, StrokeType::Chuck, StrokeType::Rest,
-          StrokeType::Down, StrokeType::Up, StrokeType::Rest, StrokeType::Rest,
-          StrokeType::Rest, StrokeType::Rest, StrokeType::Chuck, StrokeType::Rest,
-          StrokeType::Down, StrokeType::Up, StrokeType::Rest, StrokeType::Rest }
-    }};
-
-    const auto styleIdx = static_cast<size_t> (juce::jlimit (0, 3, static_cast<int> (currentStyle)));
-    return kPatterns[styleIdx][static_cast<size_t> (s)];
-}
-
-void UkeItCookIslandsStrummer::scheduleStrumStroke (int64_t baseSample, StrokeType stroke, double bpm) noexcept
-{
-    if (stroke == StrokeType::Rest)
+    if (numSamples <= 0)
         return;
 
-    const bool isUp = (stroke == StrokeType::Up);
-    const bool isChuck = (stroke == StrokeType::Chuck);
-    const bool isBubble = (stroke == StrokeType::Bubble);
-    const double tempoScale = juce::jlimit (0.65, 1.35, 130.0 / juce::jmax (40.0, bpm));
-    const double dirScale = isUp ? 0.72 : (stroke == StrokeType::Roll ? 0.52 : 1.12);
-    const double totalSweepSamples = (static_cast<double> (strumSpeedMs) * 0.001) * currentSampleRate * tempoScale * dirScale;
-    const double perStringSamples = totalSweepSamples / 3.0;
-    const double sixteenthSamples = (60.0 / juce::jmax (40.0, bpm)) * 0.25 * currentSampleRate;
+    juce::MidiBuffer passthroughMidi;
+    bool chordChanged = false;
+    float lastVel = 0.85f;
 
-    const float baseVel = isChuck ? 0.62f : (isUp ? 0.76f : (stroke == StrokeType::Roll ? 0.92f : 0.86f));
-    const int64_t gateLen = static_cast<int64_t> (sixteenthSamples * (isBubble ? (0.35 + 0.55 * bubbleGate) : 1.8));
-
-    for (int i = 0; i < 4; ++i)
+    for (const auto meta : midiMessages)
     {
-        const int course = isUp ? (3 - i) : i;
-        const int64_t offset = static_cast<int64_t> (std::round (i * perStringSamples));
-        const int note = activeMidiNotes[static_cast<size_t> (course)];
-
-        ScheduledStrumEvent onEv;
-        onEv.triggerSample = baseSample + offset;
-        onEv.midiNote = note;
-        onEv.velocity = juce::jlimit (0.1f, 1.0f, baseVel - 0.03f * static_cast<float> (i));
-        onEv.courseIndex = static_cast<uint8_t> (course);
-        onEv.isNoteOn = true;
-        onEv.isUpstroke = isUp;
-        onEv.isChuck = isChuck;
-        onEv.isBubbleMute = false;
-        enqueueEvent (onEv);
-
-        if (tamanu8String)
+        const auto msg = meta.getMessage();
+        if (msg.isController() && msg.getControllerNumber() == 64)
         {
-            ScheduledStrumEvent compEv = onEv;
-            compEv.triggerSample += static_cast<int64_t> (0.0022 * currentSampleRate);
-            compEv.velocity *= 0.72f;
-            // Octave companion on C course, unison shimmer on others
-            if (course == 1)
-                compEv.midiNote = juce::jmin (108, note + 12);
-            enqueueEvent (compEv);
-        }
-
-        if (isBubble || isChuck)
-        {
-            ScheduledStrumEvent offEv;
-            offEv.triggerSample = baseSample + offset + gateLen;
-            offEv.midiNote = note;
-            offEv.velocity = 0.0f;
-            offEv.courseIndex = static_cast<uint8_t> (course);
-            offEv.isNoteOn = false;
-            offEv.isBubbleMute = isBubble;
-            enqueueEvent (offEv);
-        }
-    }
-}
-
-void UkeItCookIslandsStrummer::processMidiBlock (juce::MidiBuffer& incomingAndOutgoingMidi,
-                                                 int numSamples,
-                                                 double hostBpm,
-                                                 bool hostPlaying,
-                                                 double hostPpqPosition)
-{
-    scratchMidiBuffer.clear();
-
-    if (wasEnabled && ! isEnabled)
-    {
-        flushAllActiveNotes (scratchMidiBuffer, 0);
-        incomingAndOutgoingMidi.swapWith (scratchMidiBuffer);
-        wasEnabled = false;
-        absoluteSamplePos += numSamples;
-        return;
-    }
-    wasEnabled = isEnabled;
-
-    if (! isEnabled)
-    {
-        absoluteSamplePos += numSamples;
-        return;
-    }
-
-    smoothedBpm.setTargetValue (juce::jlimit (40.0, 240.0, hostBpm));
-    const double effectiveBpm = smoothedBpm.skip (numSamples);
-
-    for (const auto metadata : incomingAndOutgoingMidi)
-        handleIncomingMidi (metadata.getMessage());
-
-    if (chordActive)
-    {
-        const double sixteenthSamples = (60.0 / effectiveBpm) * 0.25 * currentSampleRate;
-
-        if (hostPlaying && hostPpqPosition >= 0.0)
-        {
-            const double startSixteenth = hostPpqPosition * 4.0;
-            const double endSixteenth = startSixteenth + (static_cast<double> (numSamples) / sixteenthSamples);
-            const int firstStep = static_cast<int> (std::floor (startSixteenth));
-            const int lastStep  = static_cast<int> (std::floor (endSixteenth));
-
-            for (int step = firstStep; step <= lastStep; ++step)
+            sustainPedalDown = (msg.getControllerValue() >= 64);
+            if (! sustainPedalDown)
             {
-                if (step != lastStepTriggered)
+                for (int n = 0; n < 128; ++n)
                 {
-                    lastStepTriggered = step;
-                    const double deltaSixteenths = juce::jmax (0.0, static_cast<double> (step) - startSixteenth);
-                    const int sampleOffset = juce::jlimit (0, juce::jmax (0, numSamples - 1),
-                                                           static_cast<int> (std::round (deltaSixteenths * sixteenthSamples)));
-                    const int wrappedStep = ((step % 16) + 16) % 16;
-                    currentStepAtomic.store (wrappedStep, std::memory_order_relaxed);
-                    scheduleStrumStroke (absoluteSamplePos + sampleOffset, getPatternStep (wrappedStep), effectiveBpm);
+                    if (sustainedNotes[static_cast<size_t> (n)] && ! heldNotes[static_cast<size_t> (n)])
+                    {
+                        sustainedNotes[static_cast<size_t> (n)] = false;
+                        passthroughMidi.addEvent (juce::MidiMessage::noteOff (1, n, 0.0f), meta.samplePosition);
+                    }
                 }
             }
+            continue;
+        }
+
+        if (msg.isNoteOn() && msg.getVelocity() > 0)
+        {
+            const int n = juce::jlimit (0, 127, msg.getNoteNumber());
+            if (! heldNotes[static_cast<size_t> (n)])
+            {
+                heldNotes[static_cast<size_t> (n)] = true;
+                ++heldNoteCount;
+            }
+            sustainedNotes[static_cast<size_t> (n)] = false;
+            lastVel = msg.getFloatVelocity();
+            chordChanged = true;
+        }
+        else if (msg.isNoteOff() || (msg.isNoteOn() && msg.getVelocity() == 0))
+        {
+            const int n = juce::jlimit (0, 127, msg.getNoteNumber());
+            if (heldNotes[static_cast<size_t> (n)])
+            {
+                heldNotes[static_cast<size_t> (n)] = false;
+                heldNoteCount = juce::jmax (0, heldNoteCount - 1);
+            }
+            if (sustainPedalDown)
+                sustainedNotes[static_cast<size_t> (n)] = true;
         }
         else
         {
-            // Free-running internal groove clock when DAW transport is stopped
-            double remaining = static_cast<double> (numSamples);
-            int offset = 0;
-            while (remaining > 0.0)
-            {
-                if (internalPhaseSamples <= 0.0)
-                {
-                    lastStepTriggered = (lastStepTriggered + 1) & 15;
-                    currentStepAtomic.store (lastStepTriggered, std::memory_order_relaxed);
-                    scheduleStrumStroke (absoluteSamplePos + offset, getPatternStep (lastStepTriggered), effectiveBpm);
-                    internalPhaseSamples += sixteenthSamples;
-                }
-                const double advance = juce::jmin (remaining, internalPhaseSamples);
-                internalPhaseSamples -= advance;
-                remaining -= advance;
-                offset += static_cast<int> (std::round (advance));
-            }
+            passthroughMidi.addEvent (msg, meta.samplePosition);
         }
     }
 
-    const int64_t blockEnd = absoluteSamplePos + numSamples;
-    for (auto& ev : eventQueue)
+    if (! enabled)
     {
-        if (! ev.active)
-            continue;
-
-        if (ev.triggerSample < blockEnd)
+        if (capoOffset != 0)
         {
-            const int sampleOffset = juce::jlimit (0, juce::jmax (0, numSamples - 1),
-                                                   static_cast<int> (ev.triggerSample - absoluteSamplePos));
+            juce::MidiBuffer shifted;
+            for (const auto meta : midiMessages)
+            {
+                auto msg = meta.getMessage();
+                if (msg.isNoteOnOrOff())
+                    msg.setNoteNumber (juce::jlimit (24, 108, msg.getNoteNumber() + capoOffset));
+                shifted.addEvent (msg, meta.samplePosition);
+            }
+            midiMessages.swapWith (shifted);
+        }
+        return;
+    }
+
+    std::array<int, 8> activeList {};
+    int activeCount = 0;
+    for (int n = 0; n < 128 && activeCount < 8; ++n)
+    {
+        if (heldNotes[static_cast<size_t> (n)] || sustainedNotes[static_cast<size_t> (n)])
+            activeList[static_cast<size_t> (activeCount++)] = n;
+    }
+
+    if (chordChanged && activeCount > 0)
+    {
+        updateChordVoicingFromNotes (activeList.data(), activeCount);
+        if (! isPlaying || ppqPosition < 0.0)
+            scheduleStrokeAt (StrokeType::Down, 0, lastVel, bpm);
+    }
+
+    const double safeBpm = juce::jlimit (40.0, 260.0, bpm);
+    const double beatsPerBlock = (static_cast<double> (numSamples) / sampleRate) * (safeBpm / 60.0);
+    const double stepSizeBeats = 0.25;
+
+    if (isPlaying && ppqPosition >= 0.0)
+    {
+        if (! wasPlaying)
+        {
+            const double stepPos = ppqPosition / stepSizeBeats;
+            stepCounter = static_cast<int> (std::floor (stepPos)) & 15;
+            const double fracIntoStep = stepPos - std::floor (stepPos);
+            stepAccumulatorBeats = fracIntoStep * stepSizeBeats;
+        }
+
+        const double startBeats = stepAccumulatorBeats;
+        const double endBeats = startBeats + beatsPerBlock;
+
+        int firstStepOffset = static_cast<int> (std::ceil ((startBeats - 1.0e-9) / stepSizeBeats));
+        int lastStepOffset  = static_cast<int> (std::floor ((endBeats - 1.0e-9) / stepSizeBeats));
+
+        for (int k = firstStepOffset; k <= lastStepOffset; ++k)
+        {
+            const double beatAtStep = k * stepSizeBeats;
+            const double relBeats = juce::jlimit (0.0, beatsPerBlock, beatAtStep - startBeats);
+            const int samplePos = juce::jlimit (0, numSamples - 1,
+                static_cast<int> ((relBeats / juce::jmax (1.0e-9, beatsPerBlock)) * numSamples));
+
+            const int stepIdx = ((stepCounter + k) % 16 + 16) % 16;
+            currentStepAtomic.store (stepIdx, std::memory_order_relaxed);
+
+            if (activeCount > 0)
+                scheduleStrokeAt (getPatternStep (stepIdx), samplePos, lastVel, safeBpm);
+        }
+
+        stepAccumulatorBeats = endBeats;
+        while (stepAccumulatorBeats >= stepSizeBeats)
+        {
+            stepAccumulatorBeats -= stepSizeBeats;
+            stepCounter = (stepCounter + 1) & 15;
+        }
+        lastPpq = ppqPosition;
+    }
+    else
+    {
+        if (wasPlaying)
+            stepAccumulatorBeats = 0.0;
+        lastPpq = -1.0;
+    }
+
+    wasPlaying = isPlaying;
+
+    juce::MidiBuffer outputMidi = passthroughMidi;
+
+    for (size_t i = 0; i < queueCount; ++i)
+    {
+        const auto& ev = scheduledQueue[i];
+        if (ev.sampleOffset < numSamples)
+        {
+            const int clampedOffset = juce::jmax (0, ev.sampleOffset);
             if (ev.isNoteOn)
-            {
-                // Encode articulation flags cleanly in MIDI channel:
-                // ch 1 = Down, ch 2 = Up, ch 3 = Chuck
-                const int ch = ev.isChuck ? 3 : (ev.isUpstroke ? 2 : 1);
-                scratchMidiBuffer.addEvent (juce::MidiMessage::noteOn (ch, ev.midiNote, ev.velocity), sampleOffset);
-                soundingMidiNotes[static_cast<size_t> (ev.midiNote)] = true;
-            }
+                outputMidi.addEvent (juce::MidiMessage::noteOn (ev.midiChannel, ev.midiNote, ev.velocity), clampedOffset);
             else
-            {
-                const int ch = ev.isBubbleMute ? 4 : 1;
-                scratchMidiBuffer.addEvent (juce::MidiMessage::noteOff (ch, ev.midiNote), sampleOffset);
-                soundingMidiNotes[static_cast<size_t> (ev.midiNote)] = false;
-            }
-            ev.active = false;
+                outputMidi.addEvent (juce::MidiMessage::noteOff (ev.midiChannel, ev.midiNote, 0.0f), clampedOffset);
         }
     }
 
-    incomingAndOutgoingMidi.swapWith (scratchMidiBuffer);
-    absoluteSamplePos = blockEnd;
+    size_t keepQueue = 0;
+    for (size_t i = 0; i < queueCount; ++i)
+    {
+        auto ev = scheduledQueue[i];
+        if (ev.sampleOffset >= numSamples)
+        {
+            ev.sampleOffset -= numSamples;
+            scheduledQueue[keepQueue++] = ev;
+        }
+    }
+    queueCount = keepQueue;
+
+    size_t keepOffs = 0;
+    for (size_t i = 0; i < pendingOffCount; ++i)
+    {
+        auto off = pendingOffs[i];
+        if (off.samplesRemaining < numSamples)
+        {
+            outputMidi.addEvent (juce::MidiMessage::noteOff (off.midiChannel, off.midiNote, 0.0f),
+                                  juce::jmax (0, off.samplesRemaining));
+        }
+        else
+        {
+            off.samplesRemaining -= numSamples;
+            pendingOffs[keepOffs++] = off;
+        }
+    }
+    pendingOffCount = keepOffs;
+
+    midiMessages.swapWith (outputMidi);
 }
 
 } // namespace ukeit
