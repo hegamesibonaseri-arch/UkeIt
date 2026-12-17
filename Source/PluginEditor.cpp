@@ -570,7 +570,7 @@ void UkeItAudioProcessorEditor::paint (juce::Graphics& g)
         const float glow = stringGlow[static_cast<size_t> (s)];
         const float y = strTop + s * strGap + std::sin (glow * 18.0f) * glow * 2.2f;
         const bool lit = glow > 0.05f;
-        g.setColour (lit ? juce::Colour (kGoldBright).interpolatingWith (juce::Colour (0xFFDCE6F2u), 1.0f - glow)
+        g.setColour (lit ? juce::Colour (kGoldBright).interpolatedWith (juce::Colour (0xFFDCE6F2u), 1.0f - glow)
                          : juce::Colour (0xFFDCE6F2u).withAlpha (0.80f));
         g.drawLine (startX, y, startX + numFrets * fretW, y, lit ? (1.5f + glow * 1.4f) : (s == 1 ? 1.8f : 1.3f));
 
